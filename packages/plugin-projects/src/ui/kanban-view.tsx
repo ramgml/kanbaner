@@ -233,6 +233,14 @@ function focusAfterCardDelete(info: CardDeleteFocusInfo): void {
     }
   }
 
+  if (
+    focusTarget(
+      document.querySelector<HTMLElement>('[data-testid="kanban-card-delete-refresh-error"]'),
+    )
+  ) {
+    return;
+  }
+
   if (focusTarget(document.querySelector<HTMLElement>('[data-testid="kanban-error"]'))) {
     return;
   }
@@ -261,7 +269,16 @@ const COLUMN_VERSION_CONFLICT_MESSAGE =
   "Колонка уже изменена в другом месте. Доска перечитана — проверьте порядок и повторите действие.";
 
 /** Результат перечитки доски для операций, которым важна свежесть версий. */
-type ReloadOutcome = "applied" | "failed" | "superseded";
+export type ReloadOutcome = "applied" | "failed" | "superseded";
+
+/**
+ * Свежая версия есть только после полностью применённой перечитки.
+ * `failed` и защитный `superseded` не дают права повторять команду со старой
+ * версией, даже если частично обновлённые колонки уже отрисованы.
+ */
+export function isFreshReloadOutcome(outcome: ReloadOutcome): boolean {
+  return outcome === "applied";
+}
 
 interface ColumnPage {
   readonly items: readonly Task[];
@@ -527,6 +544,11 @@ export function KanbanView({
   const [conflicts, setConflicts] = useState<ReadonlySet<string>>(() => new Set());
   const [subtaskCounts, setSubtaskCounts] = useState<Readonly<Record<string, number | null>>>({});
   const [error, setError] = useState<string | null>(null);
+  /**
+   * Ошибка «после удаления доска не перечитана» живёт отдельно от общей
+   * `error`: успешный retry не должен стирать ошибку другой операции.
+   */
+  const [cardDeleteRefreshError, setCardDeleteRefreshError] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragPreview, setDragPreview] = useState<DragPreview | null>(null);
   const [dragOver, setDragOver] = useState<DropTarget | null>(null);
@@ -625,8 +647,11 @@ export function KanbanView({
   /** Монотонный токен: поздний finally старого проекта не снимает новый pending. */
   const cardDeleteRequestRef = useRef(0);
   const cardDeleteFocusRef = useRef<CardDeleteFocusInfo | null>(null);
-  /** Постоянная ошибка «удалено, но доска не обновлена» снимается только reload. */
-  const cardDeleteRefreshFailedRef = useRef(false);
+  /**
+   * `null` — повторное удаление разрешено. Непустая строка блокирует
+   * open/confirm до успешной полной перечитки и не смешивается с `error`.
+   */
+  const cardDeleteRefreshErrorRef = useRef<string | null>(null);
 
   effectiveProjectIdRef.current = effectiveProjectId;
 
@@ -1160,11 +1185,11 @@ export function KanbanView({
         setBulkDeleteError(null);
       }
 
-      // Ошибка «удалено, но доска не обновлена» снимается только фактической
-      // успешной перечиткой, а не bump revision и не сменой UI-состояния.
-      if (cardDeleteRefreshFailedRef.current && refreshComplete) {
-        cardDeleteRefreshFailedRef.current = false;
-        setError(null);
+      // Ошибка удаления снимается только фактической успешной перечиткой и
+      // только своя: общая `error` другой операции остаётся нетронутой.
+      if (cardDeleteRefreshErrorRef.current !== null && refreshComplete) {
+        cardDeleteRefreshErrorRef.current = null;
+        setCardDeleteRefreshError(null);
       }
 
       return refreshComplete ? "applied" : "failed";
@@ -1298,7 +1323,8 @@ export function KanbanView({
     cardDeleteRequestRef.current += 1;
     cardDeleteGuardRef.current = false;
     cardDeleteFocusRef.current = null;
-    cardDeleteRefreshFailedRef.current = false;
+    cardDeleteRefreshErrorRef.current = null;
+    setCardDeleteRefreshError(null);
     setCardDeleteTarget(null);
     setCardDeleteError(null);
     setCardDeleteSubmitting(false);
@@ -1330,7 +1356,7 @@ export function KanbanView({
       cardDeleteRequestRef.current += 1;
       cardDeleteGuardRef.current = false;
       cardDeleteFocusRef.current = null;
-      cardDeleteRefreshFailedRef.current = false;
+      cardDeleteRefreshErrorRef.current = null;
     },
     [],
   );
@@ -1835,9 +1861,15 @@ export function KanbanView({
     });
   };
 
+  const setCardDeleteRefreshBlocked = (message: string | null): void => {
+    cardDeleteRefreshErrorRef.current = message;
+    setCardDeleteRefreshError(message);
+  };
+
   const openCardDelete = (task: Task): void => {
     if (
       cardDeleteGuardRef.current ||
+      cardDeleteRefreshErrorRef.current !== null ||
       pendingRef.current.has(task.id) ||
       task.projectId !== effectiveProjectIdRef.current
     ) {
@@ -1862,7 +1894,12 @@ export function KanbanView({
   const confirmCardDelete = async (): Promise<void> => {
     const task = cardDeleteTarget;
 
-    if (task === null || cardDeleteGuardRef.current || cardDeleteSubmitting) {
+    if (
+      task === null ||
+      cardDeleteGuardRef.current ||
+      cardDeleteSubmitting ||
+      cardDeleteRefreshErrorRef.current !== null
+    ) {
       return;
     }
 
@@ -1910,13 +1947,14 @@ export function KanbanView({
       cardDeleteFocusRef.current = focusInfo;
       setCardDeleteTarget(null);
 
-      if (refreshed === "applied") {
+      if (isFreshReloadOutcome(refreshed)) {
         setColumnNotice(`Задача «${task.title}» удалена`);
         bumpKanbanRevision();
       } else {
-        // Команда прошла, но прочитать доску не удалось: stale-копии уже
-        // удалённых задач убираются локально, а массовые действия требуют
-        // успешного refresh. Ошибка не маскируется и не снимается bump-ом.
+        // Команда прошла, но свежей доски нет: stale-копии уже удалённых
+        // задач убираются локально, а массовые действия требуют успешного
+        // refresh. `superseded` тоже не даёт права на повтор со старой
+        // версией, поэтому успешное сообщение не показывается.
         removeTasksFromColumns(deletedIds);
 
         if (bulkSelectionRef.current.size > 0) {
@@ -1924,8 +1962,7 @@ export function KanbanView({
           setBulkNeedsRefresh(true);
         }
 
-        cardDeleteRefreshFailedRef.current = true;
-        setError(
+        setCardDeleteRefreshBlocked(
           `Задача «${task.title}» удалена, но доску не удалось обновить. Перечитайте доску перед следующими действиями.`,
         );
       }
@@ -1947,10 +1984,9 @@ export function KanbanView({
         cardDeleteFocusRef.current = focusInfo;
         setCardDeleteTarget(null);
 
-        if (refreshed === "failed") {
-          cardDeleteRefreshFailedRef.current = true;
+        if (!isFreshReloadOutcome(refreshed)) {
           setColumnNotice(null);
-          setError(
+          setCardDeleteRefreshBlocked(
             "Задача уже изменена в другом месте, но обновить доску не удалось. Перечитайте доску и повторите удаление.",
           );
         } else {
@@ -3487,6 +3523,17 @@ export function KanbanView({
           className="rounded-lg border border-destructive bg-destructive/5 px-2.5 py-2 text-sm text-destructive"
         >
           {error}
+        </div>
+      )}
+
+      {cardDeleteRefreshError === null ? null : (
+        <div
+          role="alert"
+          data-testid="kanban-card-delete-refresh-error"
+          tabIndex={-1}
+          className="rounded-lg border border-destructive bg-destructive/5 px-2.5 py-2 text-sm text-destructive"
+        >
+          {cardDeleteRefreshError}
         </div>
       )}
 

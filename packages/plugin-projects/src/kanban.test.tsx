@@ -14,7 +14,7 @@ import {
 } from "@kanbaner/plugin-tasks/contract";
 import type { UiOperationInvoker, UiOperationResult } from "@kanbaner/task-ui";
 
-import { KanbanView } from "./ui/kanban-view.tsx";
+import { KanbanView, isFreshReloadOutcome } from "./ui/kanban-view.tsx";
 import { TaskOverlay } from "./ui/task-overlay.tsx";
 import {
   bumpKanbanRevision,
@@ -3476,7 +3476,7 @@ describe("удаление карточки из меню", () => {
       expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
     });
     await waitFor(() => {
-      expect(screen.getByTestId("kanban-error")).toHaveFocus();
+      expect(screen.getByTestId("kanban-card-delete-refresh-error")).toHaveFocus();
     });
     expect(document.activeElement).not.toBe(document.body);
   });
@@ -3522,7 +3522,9 @@ describe("удаление карточки из меню", () => {
       expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
     });
     await waitFor(() => {
-      expect(screen.getByTestId("kanban-error")).toHaveTextContent("удалена, но доску не удалось");
+      expect(screen.getByTestId("kanban-card-delete-refresh-error")).toHaveTextContent(
+        "удалена, но доску не удалось",
+      );
     });
 
     // Partial reload оставил stale колонку, но удалённые локально исключены.
@@ -3571,7 +3573,9 @@ describe("удаление карточки из меню", () => {
       expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
     });
     await waitFor(() => {
-      expect(screen.getByTestId("kanban-error")).toHaveTextContent("удалена, но доску не удалось");
+      expect(screen.getByTestId("kanban-card-delete-refresh-error")).toHaveTextContent(
+        "удалена, но доску не удалось",
+      );
     });
 
     expect(screen.queryByTestId("kanban-card-a")).toBeNull();
@@ -3587,6 +3591,156 @@ describe("удаление карточки из меню", () => {
 
     // Ошибка не «рассасывается» bump revision: новых перечитываний нет.
     expect(operations.counts.get("kanbaner.tasks.column.list")).toBe(columnListCalls);
+  });
+
+  it("считает свежей только полностью применённую перечитку", () => {
+    expect(isFreshReloadOutcome("applied")).toBe(true);
+    // Защитный `superseded` не является свежей версией: повтор со старым
+    // expectedVersion после него запрещён так же, как после `failed`.
+    expect(isFreshReloadOutcome("failed")).toBe(false);
+    expect(isFreshReloadOutcome("superseded")).toBe(false);
+  });
+
+  it("не повторяет delete после конфликта, пока доска не перечитана", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo", version: 1 })],
+    };
+    let failTodoList = false;
+    const operations = renderBoard(board, {
+      "kanbaner.tasks.task.list": (input) => {
+        const values = inputOf(input);
+
+        if (failTodoList && values.columnId === columnIdFor("project-1", "todo")) {
+          return fail("INTERNAL", "task.list failed");
+        }
+
+        return listTasks(board, input);
+      },
+      [TASKS_COMMAND_IDS.taskDelete]: (input) => {
+        const values = inputOf(input);
+
+        if (values.expectedVersion === 1) {
+          failTodoList = true;
+          board.tasks = board.tasks.map((task) =>
+            task.id === "a" ? ({ ...task, version: 2 } as Task) : task,
+          );
+
+          return fail("VERSION_CONFLICT");
+        }
+
+        board.tasks = board.tasks.filter((task) => task.id !== String(values.id));
+
+        return ok(null);
+      },
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-card-delete-refresh-error")).toHaveTextContent(
+        "не удалось",
+      );
+    });
+
+    // Нет success-сообщения о перечитанной доске: свежей версии нет.
+    expect(screen.queryByTestId("kanban-column-notice")).toBeNull();
+    expect(screen.getByTestId("kanban-card-a")).toBeVisible();
+    expect(deleteCalls(operations)).toEqual([{ id: "a", expectedVersion: 1, confirm: true }]);
+
+    // Повторное открытие заблокировано, stale expectedVersion не отправляется.
+    openDelete("a");
+
+    expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    expect(deleteCalls(operations)).toHaveLength(1);
+
+    // Успешная полная перечитка снимает блокировку и даёт свежую версию.
+    failTodoList = false;
+
+    await act(async () => {
+      bumpKanbanRevision();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-refresh-error")).toBeNull();
+    });
+
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-a")).toBeNull();
+    });
+
+    expect(deleteCalls(operations)).toEqual([
+      { id: "a", expectedVersion: 1, confirm: true },
+      { id: "a", expectedVersion: 2, confirm: true },
+    ]);
+  });
+
+  it("успешный retry удаления не стирает ошибку другой операции", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [
+        makeTask("a", { status: "todo", version: 1 }),
+        makeTask("b", { status: "todo", position: 1 }),
+      ],
+    };
+    let failTodoList = false;
+    renderBoard(board, {
+      "kanbaner.tasks.task.list": (input) => {
+        const values = inputOf(input);
+
+        if (failTodoList && values.columnId === columnIdFor("project-1", "todo")) {
+          return fail("INTERNAL", "task.list failed");
+        }
+
+        return listTasks(board, input);
+      },
+      [TASKS_COMMAND_IDS.taskDelete]: () => {
+        failTodoList = true;
+        board.tasks = board.tasks.map((task) =>
+          task.id === "a" ? ({ ...task, version: 2 } as Task) : task,
+        );
+
+        return fail("VERSION_CONFLICT");
+      },
+      [TASKS_COMMAND_IDS.taskMove]: () => fail("INTERNAL", "move failed"),
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-card-delete-refresh-error")).toBeVisible();
+    });
+
+    // Другая операция пишет свою ошибку, пока доска ещё не перечитана.
+    fireEvent.click(screen.getByTestId("kanban-menu-b"));
+    fireEvent.click(screen.getByTestId(`kanban-move-b-${columnIdFor("project-1", "in_progress")}`));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-error")).toHaveTextContent("move failed");
+    });
+    expect(screen.getByTestId("kanban-card-delete-refresh-error")).toBeVisible();
+
+    failTodoList = false;
+
+    await act(async () => {
+      bumpKanbanRevision();
+    });
+
+    // Успешный retry снимает только свою delete-ошибку.
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-refresh-error")).toBeNull();
+    });
+    expect(screen.getByTestId("kanban-error")).toHaveTextContent("move failed");
   });
 });
 
