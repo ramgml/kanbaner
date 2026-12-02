@@ -12,10 +12,11 @@ import {
   type OpenCodeToolMessage,
 } from "./tool-call.tsx";
 import { OPENCODE_CATALOG_TOOLS } from "./tool-metadata.ts";
-import { OPENCODE_DRAFTS_KEY, readDrafts, writeDraft } from "./drafts.ts";
+import { OPENCODE_DRAFTS_KEY, OPENCODE_SESSION_KEY, readDrafts, writeDraft } from "./drafts.ts";
+import { OPENCODE_ACTIVE_TURN_KEY, readActiveTurn, writeActiveTurn } from "./active-turn.ts";
 import { formatSessionUpdatedAt } from "./session-history.tsx";
 import type { OpenCodeCatalog, OpenCodeSessionView, OpenCodeStreamEvent } from "./types.ts";
-import { OpenCodePanel } from "./ui.tsx";
+import { OpenCodePanel, opencodeRecoveryTimings } from "./ui.tsx";
 
 const catalog: OpenCodeCatalog = {
   providers: [
@@ -190,6 +191,10 @@ function imageFile(name = "pixel.png"): File {
 
 beforeEach(() => {
   window.localStorage.clear();
+  window.sessionStorage.clear();
+  opencodeRecoveryTimings.backoffMs = [5];
+  opencodeRecoveryTimings.requestTimeoutMs = 500;
+  opencodeRecoveryTimings.missingGraceMs = 50;
   fetchMock = vi.fn<Fetch>();
   vi.stubGlobal("fetch", fetchMock);
 
@@ -217,6 +222,10 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+  // Тестовые тайминги не должны протекать за пределы файла: возвращаем production.
+  opencodeRecoveryTimings.backoffMs = [1_000, 2_000, 3_000, 5_000];
+  opencodeRecoveryTimings.requestTimeoutMs = 5_000;
+  opencodeRecoveryTimings.missingGraceMs = 10_000;
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: undefined,
@@ -4986,5 +4995,562 @@ describe("OpenCode session history", () => {
       expect(screen.getByTestId("opencode-turn-status")).toHaveTextContent("Готово"),
     );
     expect(promptCalls).toBe(2);
+  });
+});
+
+describe("OpenCode reload recovery", () => {
+  const TURN_ID = "msg_abcdefgh";
+
+  function recoveredSession(messages: readonly unknown[] = []): OpenCodeSessionView {
+    return { ...session(), messages: messages as OpenCodeSessionView["messages"] };
+  }
+
+  function seedActiveTurn(
+    patch: {
+      readonly sessionID?: string;
+      readonly turnID?: string;
+      readonly admittedTurnID?: string | null;
+      readonly startedAt?: number;
+    } = {},
+  ): void {
+    const sessionID = patch.sessionID ?? "ses-1";
+    writeActiveTurn({
+      sessionID,
+      turnID: patch.turnID ?? TURN_ID,
+      admittedTurnID: patch.admittedTurnID ?? null,
+      startedAt: patch.startedAt ?? Date.now(),
+    });
+    window.localStorage.setItem(OPENCODE_SESSION_KEY, sessionID);
+  }
+
+  function mockRecovered(options: {
+    readonly status: () => Response | Promise<Response>;
+    readonly sessionView?: OpenCodeSessionView;
+    readonly cancel?: (init?: RequestInit) => Response | Promise<Response>;
+  }): void {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog" && init?.method === undefined) return success(catalog);
+      if (url === "/api/opencode/session/ses-1" && init?.method === undefined) {
+        return success(options.sessionView ?? session());
+      }
+      if (url.startsWith("/api/opencode/session/ses-1?turnID=") && init?.method === undefined) {
+        return options.status();
+      }
+      if (url === "/api/opencode/session/ses-1/cancel" && init?.method === "POST") {
+        if (options.cancel === undefined) throw new Error("Unexpected cancel");
+        return options.cancel(init);
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+  }
+
+  it("восстанавливает running turn после remount через status GET без prompt", async () => {
+    seedActiveTurn();
+    mockRecovered({
+      status: () =>
+        success({
+          session: recoveredSession([
+            { id: "user:1", role: "user", text: "Вопрос" },
+            { id: "assistant:1", role: "assistant", text: "Канонический ответ" },
+          ]),
+          outcome: "done",
+        }),
+    });
+    render(<OpenCodePanel />);
+
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Готово"));
+    expect(screen.getByText("Канонический ответ")).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Сообщение OpenCode" })).toBeEnabled();
+    expect(readActiveTurn()).toBeNull();
+
+    const urls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(urls.some((url) => url.includes(`turnID=${TURN_ID}`))).toBe(true);
+    expect(urls.some((url) => url.endsWith("/prompt"))).toBe(false);
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => String(url) === "/api/opencode/session" && init?.method === "POST",
+      ),
+    ).toBe(false);
+  });
+
+  it("pending сохраняет running/Stop и затем применяет canonical done", async () => {
+    opencodeRecoveryTimings.backoffMs = [100];
+    seedActiveTurn();
+    let statusCalls = 0;
+    mockRecovered({
+      status: () => {
+        statusCalls += 1;
+        return success({
+          session: recoveredSession(
+            statusCalls === 1
+              ? [{ id: "user:1", role: "user", text: "Вопрос" }]
+              : [
+                  { id: "user:1", role: "user", text: "Вопрос" },
+                  { id: "assistant:1", role: "assistant", text: "Поздний canonical ответ" },
+                ],
+          ),
+          outcome: statusCalls === 1 ? "pending" : "done",
+        });
+      },
+    });
+    render(<OpenCodePanel />);
+
+    const status = await screen.findByTestId("opencode-turn-status");
+    expect(status).toHaveTextContent("Выполняется");
+    expect(screen.getByRole("button", { name: "Остановить OpenCode" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Сообщение OpenCode" })).toBeDisabled();
+
+    await waitFor(() => expect(status).toHaveTextContent("Готово"));
+    expect(screen.getByText("Поздний canonical ответ")).toBeVisible();
+    expect(statusCalls).toBeGreaterThanOrEqual(2);
+    expect(readActiveTurn()).toBeNull();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/prompt"))).toBe(false);
+  });
+
+  it("missing в пределах admission grace продолжает polling и не объявляет unconfirmed", async () => {
+    opencodeRecoveryTimings.missingGraceMs = 1_000;
+    seedActiveTurn();
+    let missingCalls = 0;
+    mockRecovered({
+      status: () => {
+        missingCalls += 1;
+        return success({
+          session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+          outcome: "missing",
+        });
+      },
+    });
+    render(<OpenCodePanel />);
+
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(missingCalls).toBeGreaterThanOrEqual(1));
+    expect(status).toHaveTextContent("Выполняется");
+    expect(status).not.toHaveTextContent("Результат не подтверждён");
+    expect(screen.queryByRole("button", { name: "Проверить статус" })).toBeNull();
+    expect(readActiveTurn()).not.toBeNull();
+  });
+
+  it("stale missing даёт unconfirmed с ручной проверкой без auto-retry", async () => {
+    seedActiveTurn({ startedAt: Date.now() - 10_000 });
+    let statusCalls = 0;
+    mockRecovered({
+      status: () => {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return success({
+            session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+            outcome: "missing",
+          });
+        }
+        return success({
+          session: recoveredSession([
+            { id: "user:1", role: "user", text: "Вопрос" },
+            { id: "assistant:1", role: "assistant", text: "Поздний ответ" },
+          ]),
+          outcome: "done",
+        });
+      },
+    });
+    render(<OpenCodePanel />);
+
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Результат не подтверждён"));
+    expect(screen.getByRole("button", { name: "Проверить статус" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Повторить запрос" })).toBeNull();
+    expect(readActiveTurn()).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Проверить статус" }));
+    await waitFor(() => expect(status).toHaveTextContent("Готово"));
+    expect(screen.getByText("Поздний ответ")).toBeVisible();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/prompt"))).toBe(false);
+  });
+
+  it.each([
+    ["error", "OpenCode сообщил об ошибке", "Canonical failure"],
+    ["cancelled", "Остановлено", "Canonical cancelled"],
+  ] as const)("recovered %s применяет canonical session", async (outcome, label, canonicalText) => {
+    seedActiveTurn();
+    mockRecovered({
+      status: () =>
+        success({
+          session: recoveredSession([
+            { id: "user:1", role: "user", text: "Вопрос" },
+            { id: "assistant:1", role: "assistant", text: canonicalText },
+          ]),
+          outcome,
+        }),
+    });
+    render(<OpenCodePanel />);
+
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent(label));
+    expect(screen.getByText(canonicalText)).toBeVisible();
+    expect(readActiveTurn()).toBeNull();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/prompt"))).toBe(false);
+  });
+
+  it("recovered Stop отправляет один cancel с original turnID и показывает Остановлено", async () => {
+    seedActiveTurn({ admittedTurnID: "msg_server:1" });
+    const cancelCalls: Array<{ body: unknown; headers: HeadersInit | undefined }> = [];
+    mockRecovered({
+      status: () =>
+        success({
+          session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+          outcome: "pending",
+        }),
+      cancel: (init) => {
+        cancelCalls.push({
+          body: JSON.parse(String(init?.body)),
+          headers: init?.headers,
+        });
+        return success({ accepted: true, turnID: TURN_ID });
+      },
+    });
+    render(<OpenCodePanel />);
+
+    const stop = await screen.findByRole("button", { name: "Остановить OpenCode" });
+    fireEvent.click(stop);
+    fireEvent.click(stop);
+
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Остановлено"));
+    expect(cancelCalls).toHaveLength(1);
+    expect(cancelCalls[0]?.body).toEqual({ turnID: TURN_ID });
+    expect(cancelCalls[0]?.headers).toMatchObject({
+      "content-type": "application/json",
+      "x-kanbaner-client": "ui",
+    });
+    expect(readActiveTurn()).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Сообщение OpenCode" })).toBeEnabled();
+  });
+
+  it("неуспешный recovered cancel не показывает Остановлено и оставляет ручную проверку", async () => {
+    seedActiveTurn();
+    mockRecovered({
+      status: () =>
+        success({
+          session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+          outcome: "pending",
+        }),
+      cancel: () => failure(503),
+    });
+    render(<OpenCodePanel />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить OpenCode" }));
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Не удалось остановить OpenCode"));
+    expect(status).toHaveTextContent("Временно недоступно");
+    expect(status).not.toHaveTextContent("Остановлено");
+    expect(screen.getByRole("button", { name: "Проверить статус" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Повторить запрос" })).toBeNull();
+    expect(readActiveTurn()).not.toBeNull();
+  });
+
+  it("live Stop сначала отменяет turn на сервере тем же client turnID", async () => {
+    const posted: { body: Record<string, unknown> | null; signal: AbortSignal | null | undefined } =
+      {
+        body: null,
+        signal: undefined,
+      };
+    const cancelBodies: unknown[] = [];
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return Promise.resolve(success(catalog));
+      if (url === "/api/opencode/session" && init?.method === "POST") {
+        return Promise.resolve(success(session()));
+      }
+      if (url === "/api/opencode/session/ses-1" && init?.method === undefined) {
+        return Promise.resolve(success(session()));
+      }
+      if (url.endsWith("/prompt")) {
+        posted.body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        posted.signal = init?.signal;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(abortError()), { once: true });
+        });
+      }
+      if (url.endsWith("/cancel")) {
+        cancelBodies.push(JSON.parse(String(init?.body)));
+        return Promise.resolve(success({ accepted: true, turnID: TURN_ID }));
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(message, { target: { value: "Долгий запрос" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await waitFor(() => expect(posted.body).not.toBeNull());
+
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить OpenCode" }));
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Остановлено"));
+    expect(posted.body?.turnID).toMatch(/^msg_/u);
+    expect(cancelBodies).toEqual([{ turnID: posted.body?.turnID }]);
+    expect(posted.signal?.aborted).toBe(true);
+    expect(readActiveTurn()).toBeNull();
+  });
+
+  it("неуспешный live cancel даёт unconfirmed вместо Остановлено", async () => {
+    let promptPosted = false;
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return Promise.resolve(success(catalog));
+      if (url === "/api/opencode/session" && init?.method === "POST") {
+        return Promise.resolve(success(session()));
+      }
+      if (url === "/api/opencode/session/ses-1" && init?.method === undefined) {
+        return Promise.resolve(success(session()));
+      }
+      if (url.endsWith("/prompt")) {
+        promptPosted = true;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(abortError()), { once: true });
+        });
+      }
+      if (url.endsWith("/cancel")) return Promise.resolve(failure(503));
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(message, { target: { value: "Долгий запрос" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await waitFor(() => expect(promptPosted).toBe(true));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить OpenCode" }));
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Результат не подтверждён"));
+    expect(status).toHaveTextContent("Не удалось остановить OpenCode");
+    expect(status).not.toHaveTextContent("Остановлено");
+    expect(screen.getByRole("button", { name: "Проверить статус" })).toBeInTheDocument();
+    expect(readActiveTurn()).toBeNull();
+  });
+
+  it("сохраняет active turn до prompt POST с тем же turnID", async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return success(catalog);
+      if (url === "/api/opencode/session" && init?.method === "POST") return success(session());
+      if (url === "/api/opencode/session/ses-1") return success(session());
+      if (url.endsWith("/prompt")) return stream([{ kind: "done" }]);
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    const readers = useDeferredFileReader();
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(screen.getByLabelText("Файлы для OpenCode"), {
+      target: { files: [new File(["hello"], "notes.txt", { type: "text/plain" })] },
+    });
+    expect(await screen.findByText("notes.txt")).toBeVisible();
+    fireEvent.change(message, { target: { value: "Посмотри файл" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+
+    const stored = readActiveTurn();
+    expect(stored).not.toBeNull();
+    expect(stored?.admittedTurnID).toBeNull();
+    expect(window.sessionStorage.getItem(OPENCODE_ACTIVE_TURN_KEY)).not.toBeNull();
+
+    requireReader(readers).finish("aGVsbG8=");
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/prompt"))).toBe(true),
+    );
+    const body = JSON.parse(
+      String(fetchMock.mock.calls.find(([url]) => String(url).endsWith("/prompt"))?.[1]?.body),
+    ) as { turnID?: string };
+    expect(body.turnID).toBe(stored?.turnID);
+    await waitFor(() => expect(readActiveTurn()).toBeNull());
+  });
+
+  it("обновляет admitted ID в active record из stream event", async () => {
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return success(catalog);
+      if (url === "/api/opencode/session" && init?.method === "POST") return success(session());
+      if (url === "/api/opencode/session/ses-1") return success(session());
+      if (url.endsWith("/prompt")) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                `${JSON.stringify({ kind: "admitted", id: "msg_server:1" })}\n`,
+              ),
+            );
+          },
+        });
+        return new Response(body, { headers: { "content-type": "application/x-ndjson" } });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(message, { target: { value: "Вопрос" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+
+    await waitFor(() => expect(readActiveTurn()?.admittedTurnID).toBe("msg_server:1"));
+    expect(readActiveTurn()?.turnID).toMatch(/^msg_/u);
+  });
+
+  it("не допускает параллельные status GET и останавливает polling при unmount", async () => {
+    seedActiveTurn();
+    let statusCalls = 0;
+    let releaseFirst: (() => void) | null = null;
+    let firstSignal: AbortSignal | null | undefined;
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return Promise.resolve(success(catalog));
+      if (url === "/api/opencode/session/ses-1" && init?.method === undefined) {
+        return Promise.resolve(success(session()));
+      }
+      if (url.startsWith("/api/opencode/session/ses-1?turnID=")) {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          firstSignal = init?.signal;
+          return new Promise<Response>((resolve) => {
+            releaseFirst = () =>
+              resolve(
+                success({
+                  session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+                  outcome: "pending",
+                }),
+              );
+          });
+        }
+        return Promise.resolve(
+          success({
+            session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+            outcome: "pending",
+          }),
+        );
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    const { unmount } = render(<OpenCodePanel />);
+
+    await waitFor(() => expect(statusCalls).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(statusCalls).toBe(1);
+    expect(firstSignal?.aborted).toBe(false);
+
+    await act(async () => {
+      releaseFirst?.();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(statusCalls).toBeGreaterThanOrEqual(2));
+
+    unmount();
+    const stoppedAt = statusCalls;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(statusCalls).toBe(stoppedAt);
+  });
+
+  it("повреждённый active record не запускает recovery и не ломает composer", async () => {
+    window.localStorage.setItem(OPENCODE_SESSION_KEY, "ses-1");
+    window.sessionStorage.setItem(OPENCODE_ACTIVE_TURN_KEY, "{broken");
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return success(catalog);
+      if (url === "/api/opencode/session/ses-1" && init?.method === undefined)
+        return success(session());
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    expect(screen.queryByTestId("opencode-turn-status")).toBeNull();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("turnID="))).toBe(false);
+  });
+
+  it("полностью заблокированный sessionStorage не ломает initialize и composer", async () => {
+    const descriptor = Object.getOwnPropertyDescriptor(window, "sessionStorage");
+    Object.defineProperty(window, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError");
+      },
+    });
+    try {
+      fetchMock.mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url === "/api/opencode/catalog") return success(catalog);
+        if (url === "/api/opencode/session" && init?.method === "POST") return success(session());
+        if (url.endsWith("/prompt")) return stream([{ kind: "done" }]);
+        throw new Error(`Unexpected fetch ${url}`);
+      });
+      render(<OpenCodePanel />);
+
+      const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+      await waitFor(() => expect(message).toBeEnabled());
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.change(message, { target: { value: "Без sessionStorage" } });
+      fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("opencode-turn-status")).toHaveTextContent("Готово"),
+      );
+    } finally {
+      if (descriptor !== undefined) Object.defineProperty(window, "sessionStorage", descriptor);
+    }
+  });
+
+  it("не восстанавливает запись другой сессии", async () => {
+    seedActiveTurn({ sessionID: "ses-2" });
+    window.localStorage.setItem(OPENCODE_SESSION_KEY, "ses-1");
+    mockRecovered({
+      status: () => {
+        throw new Error("status GET must not run");
+      },
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    expect(screen.queryByTestId("opencode-turn-status")).toBeNull();
+    expect(readActiveTurn()).toBeNull();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("turnID="))).toBe(false);
+  });
+
+  it("pagehide abort при навигации сохраняет active record и не объявляет terminal", async () => {
+    let rejectPrompt: ((reason?: unknown) => void) | null = null;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return success(catalog);
+      if (url === "/api/opencode/session" && init?.method === "POST") return success(session());
+      if (url === "/api/opencode/session/ses-1") return success(session());
+      if (url.endsWith("/prompt")) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectPrompt = reject;
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(message, { target: { value: "Долгий запрос" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await screen.findByRole("button", { name: "Остановить OpenCode" });
+    expect(readActiveTurn()).not.toBeNull();
+
+    // Навигация: pagehide наступает раньше отказа fetch, а signal может быть
+    // ещё не aborted. Ни terminal, ни очистка active record недопустимы.
+    window.dispatchEvent(new Event("pagehide"));
+    await act(async () => {
+      rejectPrompt?.(abortError());
+      await Promise.resolve();
+    });
+
+    expect(readActiveTurn()).not.toBeNull();
+    expect(screen.getByTestId("opencode-turn-status")).not.toHaveTextContent("Остановлено");
+    expect(screen.getByTestId("opencode-turn-status")).not.toHaveTextContent("не подтверждён");
   });
 });

@@ -66,6 +66,12 @@ async function mockOpenCode(
       | "pending"
       | "missing"
       | ((turnID: string) => "done" | "error" | "cancelled" | "pending" | "missing");
+    /** Canonical messages для status GET; по умолчанию sessionHistory/historyMessages. */
+    readonly statusSession?: () => readonly unknown[];
+    /** Удерживает prompt response, чтобы тест успел сделать reload/close. */
+    readonly promptGate?: Promise<void>;
+    /** Ошибка cancel-роута; по умолчанию accepted. */
+    readonly cancelStatus?: () => "accepted" | "unavailable";
   },
 ) {
   const state = {
@@ -79,6 +85,7 @@ async function mockOpenCode(
     listCalls: 0,
     renameBodies: [] as Array<{ title?: unknown }>,
     statusQueries: [] as string[],
+    cancelBodies: [] as Array<{ turnID?: unknown }>,
     promptBodies: [] as Array<{
       text?: string;
       titleText?: string;
@@ -188,6 +195,12 @@ async function mockOpenCode(
       if (promptSessionID !== undefined && autoTitle !== undefined) {
         state.titles.set(promptSessionID, autoTitle);
       }
+      // Gate держит prompt response открытым: тест делает reload/close до того,
+      // как сервер отдаст terminal events. После reload запрос отменён
+      // навигацией, поэтому ошибка fulfill ожидаема и не должна валить тест.
+      if (options?.promptGate !== undefined) {
+        await options.promptGate;
+      }
       // Задержка ответа даёт тесту уйти читать выше до прихода streaming-событий.
       if (options?.promptDelayMs !== undefined) {
         await new Promise((resolve) => setTimeout(resolve, options.promptDelayMs));
@@ -215,14 +228,39 @@ async function mockOpenCode(
         { kind: "finalizing" },
         { kind: "done" },
       ];
-      await route.fulfill({
-        status: 200,
-        contentType: "application/x-ndjson",
-        body: events.map((event) => `${JSON.stringify(event)}\n`).join(""),
-        ...(autoTitle === undefined
-          ? {}
-          : { headers: { "x-kanbaner-session-title": encodeURIComponent(autoTitle) } }),
-      });
+      await route
+        .fulfill({
+          status: 200,
+          contentType: "application/x-ndjson",
+          body: events.map((event) => `${JSON.stringify(event)}\n`).join(""),
+          ...(autoTitle === undefined
+            ? {}
+            : { headers: { "x-kanbaner-session-title": encodeURIComponent(autoTitle) } }),
+        })
+        .catch((reason: unknown) => {
+          if (options?.promptGate === undefined) throw reason;
+        });
+      return;
+    }
+    if (/^\/api\/opencode\/session\/ses-\d+\/cancel$/u.test(path) && method === "POST") {
+      const body = request.postDataJSON() as { turnID?: unknown };
+      state.cancelBodies.push(body);
+      if ((options?.cancelStatus?.() ?? "accepted") === "unavailable") {
+        await route.fulfill({
+          status: 503,
+          contentType: "application/json",
+          body: JSON.stringify({
+            ok: false,
+            error: {
+              code: "DEPENDENCY_UNAVAILABLE",
+              message: "Недоступно",
+              retryable: true,
+            },
+          }),
+        });
+        return;
+      }
+      await json({ accepted: true, turnID: body.turnID });
       return;
     }
     if (
@@ -298,7 +336,13 @@ async function mockOpenCode(
         state.statusQueries.push(turnID);
         const configured = options?.statusOutcome ?? "pending";
         const outcome = typeof configured === "function" ? configured(turnID) : configured;
-        await json({ session: body, outcome });
+        await json({
+          session: {
+            ...body,
+            messages: options?.statusSession?.() ?? sessionMessages,
+          },
+          outcome,
+        });
         return;
       }
       await json(body);
@@ -380,6 +424,15 @@ async function chatAnchorTop(page: Page, anchor: ChatAnchor): Promise<number> {
     if (target === undefined) throw new Error("anchor disappeared");
     return target.getBoundingClientRect().top;
   }, anchor.index);
+}
+
+/** Управляемый gate для prompt response: reload/close происходят до terminal. */
+function deferredGate(): { readonly promise: Promise<void>; readonly release: () => void } {
+  let release = (): void => undefined;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
 }
 
 test("desktop: чтение в середине истории сохраняет видимый anchor при росте раннего сообщения", async ({
@@ -2238,4 +2291,132 @@ test("desktop rename 404: empty state, focus на CTA и без авто-POST", 
   // Empty state не создаёт сессию автоматически.
   expect(mock.createdSessions).toBe(1);
   expect(mock.renameBodies).toEqual([{ title: "Новое название" }]);
+});
+
+test("reload во время running: recovery завершает canonical done без нового prompt", async ({
+  page,
+}) => {
+  const gate = deferredGate();
+  let outcome: "pending" | "done" = "pending";
+  const runningHistory = [{ id: "user:message-0", role: "user", text: "Долгий вопрос" }];
+  const canonicalHistory = [
+    ...runningHistory,
+    { id: "assistant:message-1:0", role: "assistant", text: "Канонический ответ" },
+  ];
+  const mock = await mockOpenCode(page, () => [], [], {
+    initialMessages: [],
+    promptGate: gate.promise,
+    statusOutcome: () => outcome,
+    statusSession: () => canonicalHistory,
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await page.getByTestId("opencode-open").click();
+
+  const message = page.getByRole("textbox", { name: "Сообщение OpenCode" });
+  await expect(message).toBeEnabled();
+  await message.fill("Долгий вопрос");
+  await page.getByRole("button", { name: "Отправить", exact: true }).click();
+  await expect.poll(() => mock.promptBodies.length).toBe(1);
+  const turnID = mock.promptBodies[0]?.turnID;
+  expect(turnID).toMatch(/^msg_/u);
+  const sessionsBeforeReload = mock.createdSessions;
+  await expect(page.getByRole("button", { name: "Остановить OpenCode" })).toBeVisible();
+
+  // Prompt response висит за gate: reload обрывает старый запрос, а UI
+  // восстанавливает turn по sessionStorage без повторной отправки.
+  await page.reload();
+  await expect(page.getByTestId("opencode-turn-status")).toContainText("Выполняется");
+  await expect(page.getByRole("button", { name: "Остановить OpenCode" })).toBeVisible();
+  await expect(message).toBeDisabled();
+  expect(mock.promptBodies).toHaveLength(1);
+  expect(mock.createdSessions).toBe(sessionsBeforeReload);
+  expect(mock.cancelBodies).toHaveLength(0);
+  expect(mock.statusQueries).toContain(turnID);
+
+  outcome = "done";
+  await expect(page.getByTestId("opencode-turn-status")).toContainText("Готово");
+  await expect(page.getByText("Канонический ответ", { exact: true })).toBeVisible();
+  await expect(message).toBeEnabled();
+  expect(mock.promptBodies).toHaveLength(1);
+  expect(mock.createdSessions).toBe(sessionsBeforeReload);
+  expect(mock.cancelBodies).toHaveLength(0);
+  expect(
+    await page.evaluate(() => sessionStorage.getItem("kanbaner.opencode.activeTurn.v1")),
+  ).toBeNull();
+  gate.release();
+});
+
+test("close/reopen панели восстанавливает running turn без reload и нового prompt", async ({
+  page,
+}) => {
+  const gate = deferredGate();
+  const runningHistory = [{ id: "user:message-0", role: "user", text: "Долгий вопрос" }];
+  const mock = await mockOpenCode(page, () => [], [], {
+    initialMessages: [],
+    promptGate: gate.promise,
+    statusOutcome: () => "pending",
+    statusSession: () => runningHistory,
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await page.getByTestId("opencode-open").click();
+
+  const message = page.getByRole("textbox", { name: "Сообщение OpenCode" });
+  await expect(message).toBeEnabled();
+  await message.fill("Долгий вопрос");
+  await page.getByRole("button", { name: "Отправить", exact: true }).click();
+  await expect.poll(() => mock.promptBodies.length).toBe(1);
+  const turnID = mock.promptBodies[0]?.turnID;
+  const sessionsBeforeClose = mock.createdSessions;
+  await expect(page.getByRole("button", { name: "Остановить OpenCode" })).toBeVisible();
+
+  await page.getByTestId("opencode-close").click();
+  await expect(page.getByTestId("opencode-sidebar")).toHaveCount(0);
+  await page.getByTestId("opencode-open").click();
+  await expect(page.getByTestId("opencode-turn-status")).toContainText("Выполняется");
+  await expect(page.getByRole("button", { name: "Остановить OpenCode" })).toBeVisible();
+  await expect(message).toBeDisabled();
+  expect(mock.promptBodies).toHaveLength(1);
+  expect(mock.createdSessions).toBe(sessionsBeforeClose);
+  expect(mock.statusQueries).toContain(turnID);
+  gate.release();
+});
+
+test("Stop после reload отправляет один cancel с original turnID", async ({ page }) => {
+  const gate = deferredGate();
+  const runningHistory = [{ id: "user:message-0", role: "user", text: "Долгий вопрос" }];
+  const mock = await mockOpenCode(page, () => [], [], {
+    initialMessages: [],
+    promptGate: gate.promise,
+    statusOutcome: () => "pending",
+    statusSession: () => runningHistory,
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/");
+  await page.getByTestId("opencode-open").click();
+
+  const message = page.getByRole("textbox", { name: "Сообщение OpenCode" });
+  await expect(message).toBeEnabled();
+  await message.fill("Долгий вопрос");
+  await page.getByRole("button", { name: "Отправить", exact: true }).click();
+  await expect.poll(() => mock.promptBodies.length).toBe(1);
+  const turnID = mock.promptBodies[0]?.turnID;
+  expect(turnID).toMatch(/^msg_/u);
+  await expect(page.getByRole("button", { name: "Остановить OpenCode" })).toBeVisible();
+
+  await page.reload();
+  const stop = page.getByRole("button", { name: "Остановить OpenCode" });
+  await expect(stop).toBeVisible();
+  await stop.click();
+
+  await expect(page.getByTestId("opencode-turn-status")).toContainText("Остановлено");
+  await expect(message).toBeEnabled();
+  await expect.poll(() => mock.cancelBodies.length).toBe(1);
+  expect(mock.cancelBodies[0]).toEqual({ turnID });
+  expect(mock.promptBodies).toHaveLength(1);
+  expect(
+    await page.evaluate(() => sessionStorage.getItem("kanbaner.opencode.activeTurn.v1")),
+  ).toBeNull();
+  gate.release();
 });
