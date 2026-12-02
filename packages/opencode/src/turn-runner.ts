@@ -6,6 +6,7 @@ import { streamEvent } from "./gateway.ts";
 import {
   isOpenCodeGatewayError,
   isRecord,
+  toPublicOpenCodeGatewayError,
   type OpenCodeGateway,
   type OpenCodePromptAttachment,
   type OpenCodeStreamEvent,
@@ -107,8 +108,10 @@ export interface TurnRunner {
 }
 
 /** Второй conflicting/active start не создаёт upstream prompt. */
+export const TURN_RUNNER_CONFLICT_MESSAGE = "Ход уже выполняется или уже обработан";
+
 export class TurnRunnerConflictError extends Error {
-  constructor(message = "Ход уже выполняется или уже обработан") {
+  constructor(message = TURN_RUNNER_CONFLICT_MESSAGE) {
     super(message);
     this.name = "TurnRunnerConflictError";
   }
@@ -169,7 +172,7 @@ export function createTurnRunner(): TurnRunner {
   const prune = (): void => {
     const now = Date.now();
     for (const [key, record] of state.turns) {
-      if (isTerminalRecord(record) && now - record.completedAt > TERMINAL_TURN_RETENTION_MS) {
+      if (isTerminalRecord(record) && now - record.completedAt >= TERMINAL_TURN_RETENTION_MS) {
         state.turns.delete(key);
         dropAliasesFor(key);
       }
@@ -286,12 +289,15 @@ export function createTurnRunner(): TurnRunner {
       if (!finalizing && !emittedAny && isOpenCodeGatewayError(error)) {
         // Gateway гарантирует: его ошибка наружу означает сбой строго до
         // вызова prompt (owned session/subscription) — server-confirmed
-        // non-admission.
+        // non-admission. Structural cross-bundle ошибка может нести
+        // произвольный upstream message, поэтому текст берём только из
+        // нормализованной публичной ошибки.
+        const safe = toPublicOpenCodeGatewayError(error);
         finish(entry, "error", {
           kind: "error",
-          text: error.message,
+          text: safe.message,
           nonAdmission: true,
-          retryable: error.code === "DEPENDENCY_UNAVAILABLE",
+          retryable: safe.code === "DEPENDENCY_UNAVAILABLE",
         });
         return;
       }

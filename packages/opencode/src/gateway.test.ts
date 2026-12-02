@@ -2158,6 +2158,81 @@ describe("OpenCode gateway", () => {
     expect(interrupt).not.toHaveBeenCalled();
   });
 
+  it("abort завершает ownership, даже если SDK promise игнорирует signal", async () => {
+    // Promise без abort listener: SDK-запрос «завис» навсегда.
+    const get = vi.fn(() => new Promise<never>(() => undefined));
+    const prompt = vi.fn(async () => ({ id: "inbox-1", sessionID: "ses-1", delivery: "queue" }));
+    const cancel = vi.fn(async () => undefined);
+    const interrupt = vi.fn(async () => ({ interrupted: true }));
+    const subscribe = vi.fn();
+    const gateway = createOpenCodeGateway(
+      asClient({
+        session: { get, prompt, interrupt, inbox: { cancel } },
+        event: { subscribe },
+      }),
+    );
+    const controller = new AbortController();
+
+    const consuming = collect(gateway.prompt("ses-1", "Вопрос", controller.signal));
+    await vi.waitFor(() => expect(get).toHaveBeenCalled());
+    controller.abort();
+    const received = await consuming;
+
+    expect(received).toEqual([]);
+    expect(get).toHaveBeenCalledWith({ sessionID: "ses-1" }, { signal: controller.signal });
+    expect(prompt).not.toHaveBeenCalled();
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(interrupt).not.toHaveBeenCalled();
+  });
+
+  it("поздний settle ownership после abort не открывает subscription и не даёт unhandled rejection", async () => {
+    const secret = "late ownership secret";
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      for (const mode of ["resolve", "reject"] as const) {
+        let resolveGet!: (value: unknown) => void;
+        let rejectGet!: (error: unknown) => void;
+        const get = vi.fn(
+          () =>
+            new Promise<unknown>((resolve, reject) => {
+              resolveGet = resolve;
+              rejectGet = reject;
+            }),
+        );
+        const prompt = vi.fn(async () => ({
+          id: "inbox-1",
+          sessionID: "ses-1",
+          delivery: "queue",
+        }));
+        const subscribe = vi.fn();
+        const gateway = createOpenCodeGateway(
+          asClient({ session: { get, prompt }, event: { subscribe } }),
+        );
+        const controller = new AbortController();
+
+        const consuming = collect(gateway.prompt("ses-1", "Вопрос", controller.signal));
+        await vi.waitFor(() => expect(get).toHaveBeenCalled());
+        controller.abort();
+        await expect(consuming).resolves.toEqual([]);
+
+        if (mode === "resolve") resolveGet(ownedInfo());
+        else rejectGet(new Error(secret));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        expect(subscribe).not.toHaveBeenCalled();
+        expect(prompt).not.toHaveBeenCalled();
+      }
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("зависший inbox.cancel/interrupt не удерживает prompt дольше bounded deadline", async () => {
     const pending = new Promise<IteratorResult<OpenCodeEvent>>(() => undefined);
     const iterator = {
@@ -2435,6 +2510,34 @@ describe("OpenCode gateway", () => {
       await expect(badCursor.listSessions()).rejects.toMatchObject({
         code: "VALIDATION_ERROR",
       });
+    });
+
+    it("не раскрывает message structural gateway error на границе upstream", async () => {
+      const secret = "secret upstream response and headers";
+      const forged = {
+        name: "OpenCodeGatewayError",
+        code: "DEPENDENCY_UNAVAILABLE",
+        message: secret,
+      };
+      const gateway = createOpenCodeGateway(
+        asClient({
+          session: {
+            list: async () => {
+              throw forged;
+            },
+          },
+        }),
+      );
+      const caught = await gateway.listSessions().then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(caught).toBeInstanceOf(OpenCodeGatewayError);
+      expect(caught).toMatchObject({
+        code: "DEPENDENCY_UNAVAILABLE",
+        message: "OpenCode Service недоступен",
+      });
+      expect((caught as Error).message).not.toContain("secret");
     });
   });
 

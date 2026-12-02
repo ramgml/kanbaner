@@ -9,6 +9,7 @@ import {
   OpenCodeGatewayError,
   OPENCODE_MCP_TOOLS,
   resetTurnRunnerForTests,
+  TURN_RUNNER_CONFLICT_MESSAGE,
   type OpenCodeCatalog,
   type OpenCodeEvent,
   type OpenCodeGateway,
@@ -254,6 +255,31 @@ describe("OpenCode UI HTTP transport", () => {
     );
     expect(unavailable.status).toBe(503);
     expect(JSON.stringify(await body(unavailable))).not.toContain("secret provider");
+  });
+
+  it("не раскрывает message structural gateway error на HTTP-границе", async () => {
+    const secret = "secret upstream response and headers";
+    const forged = gateway({
+      getSession: vi.fn(async () => {
+        throw {
+          name: "OpenCodeGatewayError",
+          code: "DEPENDENCY_UNAVAILABLE",
+          message: secret,
+        };
+      }),
+    });
+    setOpenCodeGatewayForTests(forged);
+    const response = await handleOpenCodeSessionGet(
+      "ses-1",
+      request("/api/opencode/session/ses-1"),
+    );
+    expect(response.status).toBe(503);
+    const payload = await body(response);
+    expect(JSON.stringify(payload)).not.toContain("secret");
+    expect(payload).toMatchObject({
+      ok: false,
+      error: { code: "DEPENDENCY_UNAVAILABLE", message: "OpenCode Service недоступен" },
+    });
   });
 
   it("возвращает binary image preview без JSON envelope и Base64", async () => {
@@ -1583,6 +1609,10 @@ describe("OpenCode UI HTTP transport", () => {
 
       expect(second.status).toBe(409);
       expect(prompt).toHaveBeenCalledOnce();
+      expect(await body(second)).toMatchObject({
+        ok: false,
+        error: { code: "IDEMPOTENCY_CONFLICT", message: TURN_RUNNER_CONFLICT_MESSAGE },
+      });
 
       expect(
         (

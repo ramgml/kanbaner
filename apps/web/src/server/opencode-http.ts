@@ -14,6 +14,8 @@ import {
   isRecord,
   isTurnRunnerConflictError,
   OPENCODE_AGENT_ID,
+  toPublicOpenCodeGatewayError,
+  TURN_RUNNER_CONFLICT_MESSAGE,
   type OpenCodeGateway,
   type OpenCodeModelRefView,
   type OpenCodePromptAttachment,
@@ -79,8 +81,11 @@ function failure(code: PluginErrorCode, message: string): Response {
 function internalError(error: unknown): Response {
   if (error instanceof PublicHttpError) return failure(error.code, error.message);
   if (isOpenCodeGatewayError(error)) {
-    if (error.code === "DEPENDENCY_UNAVAILABLE") gatewayPromise = undefined;
-    return failure(error.code, error.message);
+    // Structural cross-bundle объект может нести произвольный upstream
+    // message; наружу отдаём только фиксированный публичный текст по code.
+    const safe = toPublicOpenCodeGatewayError(error);
+    if (safe.code === "DEPENDENCY_UNAVAILABLE") gatewayPromise = undefined;
+    return failure(safe.code, safe.message);
   }
   gatewayPromise = undefined;
   return failure("DEPENDENCY_UNAVAILABLE", "OpenCode Service недоступен");
@@ -386,7 +391,8 @@ export async function handleOpenCodePrompt(sessionID: string, request: Request):
     });
   } catch (error) {
     if (isTurnRunnerConflictError(error)) {
-      return failure("IDEMPOTENCY_CONFLICT", error.message);
+      // Structural conflict не должен передавать произвольный message.
+      return failure("IDEMPOTENCY_CONFLICT", TURN_RUNNER_CONFLICT_MESSAGE);
     }
     if (
       request.signal.aborted &&

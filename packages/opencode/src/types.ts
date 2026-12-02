@@ -250,6 +250,14 @@ const OPENCODE_GATEWAY_ERROR_CODES: ReadonlySet<string> = new Set<OpenCodeGatewa
   "DEPENDENCY_UNAVAILABLE",
 ]);
 
+/** Фиксированные публичные тексты: upstream message никогда не пробрасывается. */
+export const OPENCODE_GATEWAY_PUBLIC_MESSAGES: Readonly<Record<OpenCodeGatewayErrorCode, string>> =
+  {
+    NOT_FOUND: "Сессия OpenCode не найдена",
+    VALIDATION_ERROR: "OpenCode отклонил аргументы запроса",
+    DEPENDENCY_UNAVAILABLE: "OpenCode Service недоступен",
+  };
+
 /** Публичная ошибка адаптера без upstream response, headers и provider settings. */
 export class OpenCodeGatewayError extends Error {
   constructor(
@@ -275,6 +283,23 @@ export function isOpenCodeGatewayError(value: unknown): value is OpenCodeGateway
     typeof value.message === "string" &&
     typeof value.code === "string" &&
     OPENCODE_GATEWAY_ERROR_CODES.has(value.code)
+  );
+}
+
+/**
+ * Нормализует ошибку на границе upstream. Экземпляр текущего класса уже
+ * содержит безопасный публичный текст и возвращается как есть. Structural
+ * cross-bundle объект может нести произвольный `message` (upstream response,
+ * headers, секреты), поэтому заменяется фиксированным текстом по `code`.
+ */
+export function toPublicOpenCodeGatewayError(value: unknown): OpenCodeGatewayError {
+  if (value instanceof OpenCodeGatewayError) return value;
+  if (isOpenCodeGatewayError(value)) {
+    return new OpenCodeGatewayError(value.code, OPENCODE_GATEWAY_PUBLIC_MESSAGES[value.code]);
+  }
+  return new OpenCodeGatewayError(
+    "DEPENDENCY_UNAVAILABLE",
+    OPENCODE_GATEWAY_PUBLIC_MESSAGES.DEPENDENCY_UNAVAILABLE,
   );
 }
 

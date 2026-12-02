@@ -15,6 +15,7 @@ import {
   isOpenCodeTurnID,
   OpenCodeGatewayError,
   stringField,
+  toPublicOpenCodeGatewayError,
   truncated,
   type OpenCodeAttachmentPreview,
   type OpenCodeChatMessage,
@@ -550,7 +551,7 @@ export function streamEvent(event: OpenCodeEvent) {
 }
 
 function gatewayError(error: unknown): OpenCodeGatewayError {
-  if (isOpenCodeGatewayError(error)) return error;
+  if (isOpenCodeGatewayError(error)) return toPublicOpenCodeGatewayError(error);
   if (isRecord(error)) {
     const status =
       typeof error.status === "number"
@@ -1211,13 +1212,31 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
         throw new OpenCodeGatewayError("VALIDATION_ERROR", "Некорректный идентификатор хода");
       }
       if (signal.aborted) return;
-      // Ownership check обязан реагировать на Stop: зависший session.get не
-      // должен удерживать turn active после explicit cancel.
+      // Ownership check обязан завершаться по Stop, даже если SDK-запрос
+      // игнорирует AbortSignal и его Promise остаётся pending навсегда.
+      // Ошибки ownership сохраняются, а поздний settle после abort не должен
+      // ни открыть subscription/prompt, ни стать unhandled rejection.
+      const ownershipAborted = Symbol("ownership-aborted");
+      let detachOwnershipAbort: (() => void) | undefined;
+      const abortDuringOwnership = new Promise<typeof ownershipAborted>((resolve) => {
+        if (signal.aborted) {
+          resolve(ownershipAborted);
+          return;
+        }
+        const onAbort = (): void => resolve(ownershipAborted);
+        detachOwnershipAbort = () => signal.removeEventListener("abort", onAbort);
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
       try {
-        await ownedSession(client, sessionID, signal);
-      } catch (error) {
-        if (signal.aborted) return;
-        throw error;
+        const ownership = ownedSession(client, sessionID, signal).then(
+          () => ({ ok: true as const }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
+        const outcome = await Promise.race([ownership, abortDuringOwnership]);
+        if (outcome === ownershipAborted || signal.aborted) return;
+        if (!outcome.ok) throw outcome.error;
+      } finally {
+        detachOwnershipAbort?.();
       }
       if (signal.aborted) return;
 

@@ -10,6 +10,7 @@ import {
   resetTurnRunnerForTests,
   TurnRunnerConflictError,
 } from "./turn-runner.ts";
+import { createOpenCodeGateway } from "./gateway.ts";
 import {
   isOpenCodeGatewayError,
   OpenCodeGatewayError,
@@ -27,6 +28,10 @@ function asGateway(value: Partial<OpenCodeGateway>): OpenCodeGateway {
 
 function noopGateway(): OpenCodeGateway {
   return asGateway({});
+}
+
+function asClient(value: unknown): Parameters<typeof createOpenCodeGateway>[0] {
+  return value as Parameters<typeof createOpenCodeGateway>[0];
 }
 
 interface SubscriberTrace {
@@ -357,6 +362,93 @@ describe("OpenCode TurnRunner", () => {
     }
   });
 
+  it("terminal tombstone освобождается ровно на границе TTL", async () => {
+    vi.useFakeTimers();
+    const runner = createTurnRunner();
+    try {
+      const prompt = vi.fn(async function* () {
+        yield event("kanbaner.turn.admitted", { sessionID: "ses-1", turnID: "msg_server00004" });
+        yield event("session.execution.succeeded", { sessionID: "ses-1" });
+      });
+      const turn = runner.open({
+        gateway: asGateway({ prompt }),
+        sessionID: "ses-1",
+        text: "Первый",
+        turnID: "msg_client00004",
+      });
+      turn.start();
+      await turn.completed;
+
+      expect(vi.getTimerCount()).toBe(1);
+      expect(() =>
+        runner.open({
+          gateway: noopGateway(),
+          sessionID: "ses-1",
+          text: "Повтор",
+          turnID: "msg_client00004",
+        }),
+      ).toThrow(TurnRunnerConflictError);
+
+      // Ровно TTL, без +1ms: timer удаляет запись, а не оставляет её навсегда.
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+      expect(vi.getTimerCount()).toBe(0);
+      expect(() =>
+        runner.open({
+          gateway: noopGateway(),
+          sessionID: "ses-1",
+          text: "После retention",
+          turnID: "msg_server00004",
+        }),
+      ).not.toThrow();
+    } finally {
+      runner.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancel завершает turn, пока ownership get никогда не settle", async () => {
+    const get = vi.fn(() => new Promise<never>(() => undefined));
+    const prompt = vi.fn(async () => ({ id: "inbox-1", sessionID: "ses-1", delivery: "queue" }));
+    const eventSubscribe = vi.fn();
+    const gateway = createOpenCodeGateway(
+      asClient({ session: { get, prompt }, event: { subscribe: eventSubscribe } }),
+    );
+    const runner = createTurnRunner();
+    const turn = runner.open({
+      gateway,
+      sessionID: "ses-1",
+      text: "Вопрос",
+      turnID: "msg_pendingown1",
+    });
+    const { trace } = subscribe(turn);
+    try {
+      turn.start();
+      await vi.waitFor(() => expect(get).toHaveBeenCalled());
+      expect(runner.cancel("ses-1", "msg_pendingown1")).toEqual({ accepted: true });
+
+      // Terminal наступает по abort, не дожидаясь зависшего SDK promise.
+      await turn.completed;
+      expect(trace.events).toEqual([{ kind: "cancelled", text: "Запрос остановлен" }]);
+      expect(trace.ended).toBe(true);
+      expect(prompt).not.toHaveBeenCalled();
+      expect(eventSubscribe).not.toHaveBeenCalled();
+
+      // Слот сессии освобождён для следующего turn.
+      expect(() =>
+        runner.open({
+          gateway: noopGateway(),
+          sessionID: "ses-1",
+          text: "Next",
+          turnID: "msg_pendingnx1",
+        }),
+      ).not.toThrow();
+    } finally {
+      runner.dispose();
+    }
+  });
+
   it("unknown/foreign cancel не находит turn", () => {
     const runner = createTurnRunner();
     expect(runner.cancel("ses-1", "msg_unknown00001")).toEqual({ accepted: false });
@@ -416,6 +508,34 @@ describe("OpenCode TurnRunner", () => {
         retryable: true,
       },
     ]);
+    runner.dispose();
+  });
+
+  it("structural gateway error с secret не раскрывает message в turn trace", async () => {
+    const secret = "secret upstream response and headers";
+    const prompt = vi.fn(async function* () {
+      throw { name: "OpenCodeGatewayError", code: "DEPENDENCY_UNAVAILABLE", message: secret };
+    });
+    const runner = createTurnRunner();
+    const turn = runner.open({
+      gateway: asGateway({ prompt }),
+      sessionID: "ses-1",
+      text: "Вопрос",
+      turnID: "msg_runner000012",
+    });
+    const { trace } = subscribe(turn);
+    turn.start();
+    await turn.completed;
+
+    expect(trace.events).toEqual([
+      {
+        kind: "error",
+        text: "OpenCode Service недоступен",
+        nonAdmission: true,
+        retryable: true,
+      },
+    ]);
+    expect(JSON.stringify(trace.events)).not.toContain("secret");
     runner.dispose();
   });
 
