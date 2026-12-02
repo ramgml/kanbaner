@@ -3076,6 +3076,210 @@ describe("массовые действия с карточками", () => {
   });
 });
 
+describe("удаление карточки из меню", () => {
+  function renderBoard(board: FakeBoard, overrides: Record<string, Handler> = {}): FakeOperations {
+    const operations = createOperations(board, overrides);
+
+    render(<KanbanView invoke={operations.invoke} />);
+
+    return operations;
+  }
+
+  function openDelete(taskId: string): void {
+    fireEvent.click(screen.getByTestId(`kanban-menu-${taskId}`));
+    fireEvent.click(
+      within(screen.getByTestId(`kanban-card-menu-${taskId}`)).getByRole("menuitem", {
+        name: "Удалить",
+      }),
+    );
+  }
+
+  function deleteCalls(operations: FakeOperations): Array<Record<string, unknown>> {
+    return operations.calls
+      .filter((call) => call.operationId === TASKS_COMMAND_IDS.taskDelete)
+      .map((call) => inputOf(call.input));
+  }
+
+  function listCallCount(operations: FakeOperations): number {
+    return operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.list")
+      .length;
+  }
+
+  it("не отправляет команду при отмене и предупреждает о подзадачах", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo" })],
+    };
+    const operations = renderBoard(board);
+
+    await screen.findByTestId("kanban-card-a");
+    openDelete("a");
+
+    const dialog = screen.getByTestId("kanban-card-delete-dialog");
+
+    expect(dialog).toBeVisible();
+    expect(dialog).toHaveTextContent("Задача «Задача a» будет удалена вместе с подзадачами");
+    expect(dialog).toHaveTextContent("нельзя отменить");
+    expect(operations.counts.get(TASKS_COMMAND_IDS.taskDelete)).toBeUndefined();
+
+    fireEvent.click(screen.getByTestId("kanban-card-delete-cancel"));
+
+    expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    expect(operations.counts.get(TASKS_COMMAND_IDS.taskDelete)).toBeUndefined();
+    expect(screen.getByTestId("kanban-card-a")).toBeVisible();
+    expect(screen.getByTestId("kanban-menu-a")).toHaveFocus();
+  });
+
+  it("удаляет одной командой, перечитывает доску и снимает карточку из выбора", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo" }), makeTask("b", { status: "todo", position: 1 })],
+    };
+    const operations = renderBoard(board);
+
+    await screen.findByTestId("kanban-card-a");
+
+    fireEvent.click(screen.getByTestId("kanban-bulk-check-a"));
+    expect(screen.getByTestId("kanban-bulk-bar")).toBeVisible();
+
+    const listBefore = listCallCount(operations);
+
+    openDelete("a");
+    expect(operations.counts.get(TASKS_COMMAND_IDS.taskDelete)).toBeUndefined();
+
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+
+    expect(operations.counts.get(TASKS_COMMAND_IDS.taskDelete)).toBe(1);
+    expect(deleteCalls(operations)).toEqual([{ id: "a", expectedVersion: 1, confirm: true }]);
+    expect(listCallCount(operations)).toBeGreaterThan(listBefore);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-a")).toBeNull();
+    });
+    expect(screen.getByTestId("kanban-card-b")).toBeVisible();
+    expect(screen.queryByTestId("kanban-bulk-bar")).toBeNull();
+    expect(screen.getByTestId("kanban-column-notice")).toHaveTextContent("удалена");
+  });
+
+  it("во время удаления pending блокирует повторную отправку", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo" })],
+    };
+    const gate = deferred<null>();
+    const operations = renderBoard(board, {
+      [TASKS_COMMAND_IDS.taskDelete]: async () => {
+        await gate.promise;
+        board.tasks = board.tasks.filter((task) => task.id !== "a");
+
+        return ok(null);
+      },
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    openDelete("a");
+
+    const confirm = screen.getByTestId("kanban-card-delete-confirm");
+
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+
+    await waitFor(() => {
+      expect(confirm).toBeDisabled();
+    });
+    expect(confirm).toHaveAttribute("aria-busy", "true");
+    expect(operations.counts.get(TASKS_COMMAND_IDS.taskDelete)).toBe(1);
+    expect(screen.getByTestId("kanban-card-delete-dialog")).toBeVisible();
+
+    await act(async () => {
+      gate.resolve(null);
+      await gate.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    expect(operations.counts.get(TASKS_COMMAND_IDS.taskDelete)).toBe(1);
+  });
+
+  it("при VERSION_CONFLICT безопасно перечитывает доску и повторяет по свежей версии", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo", version: 1 })],
+    };
+    let conflict = true;
+    const operations = renderBoard(board, {
+      [TASKS_COMMAND_IDS.taskDelete]: (input) => {
+        if (conflict) {
+          conflict = false;
+          board.tasks = board.tasks.map((task) =>
+            task.id === "a" ? ({ ...task, version: 2 } as Task) : task,
+          );
+
+          return fail("VERSION_CONFLICT");
+        }
+
+        const id = String(inputOf(input).id);
+
+        board.tasks = board.tasks.filter((task) => task.id !== id);
+
+        return ok(null);
+      },
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    expect(screen.getByTestId("kanban-column-notice")).toHaveTextContent("уже изменена");
+    expect(screen.getByTestId("kanban-card-a")).toBeVisible();
+
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+
+    expect(deleteCalls(operations)).toEqual([
+      { id: "a", expectedVersion: 1, confirm: true },
+      { id: "a", expectedVersion: 2, confirm: true },
+    ]);
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-a")).toBeNull();
+    });
+  });
+
+  it("возвращает фокус на соседнюю карточку после исчезновения удалённой", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo" }), makeTask("b", { status: "todo", position: 1 })],
+    };
+
+    renderBoard(board);
+
+    await screen.findByTestId("kanban-card-a");
+
+    screen.getByTestId("kanban-menu-a").focus();
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-a")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-open-b")).toHaveFocus();
+    });
+  });
+});
+
 describe("TaskOverlay", () => {
   it("открывается только на /view/kanban и при выбранной карточке, закрывается Escape", async () => {
     const board: FakeBoard = {

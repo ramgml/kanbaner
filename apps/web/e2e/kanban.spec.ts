@@ -408,6 +408,31 @@ async function computedCssOf(locator: Locator, property: string): Promise<string
   );
 }
 
+/**
+ * Возвращает прямоугольники отдельных строк текста.
+ *
+ * `boundingBox()` элемента с переносом даёт объединяющий прямоугольник и не
+ * доказывает обтекание float. Range.getClientRects() в Chromium показывает
+ * каждую строку, поэтому по ним проверяется реальная геометрия.
+ */
+async function textLineRects(
+  locator: Locator,
+): Promise<Array<{ x: number; y: number; width: number; height: number; right: number }>> {
+  return locator.evaluate((element) => {
+    const range = document.createRange();
+
+    range.selectNodeContents(element);
+
+    return Array.from(range.getClientRects()).map((rect) => ({
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height,
+      right: rect.right,
+    }));
+  });
+}
+
 /** Разрешает CSS-токен в вычисленный цвет, не завися от сериализации OKLCH. */
 async function resolvedColorToken(page: Page, token: string): Promise<string> {
   return page.evaluate((name) => {
@@ -507,7 +532,7 @@ async function reorderWithMenu(
 }
 
 async function cardTitles(page: Page, status: keyof typeof STATUS_LABELS): Promise<string[]> {
-  const cards = column(page, status).locator('[data-testid^="kanban-card-"]');
+  const cards = column(page, status).locator("[data-card-id]");
 
   return cards.evaluateAll((elements) =>
     elements.map((element) => element.getAttribute("data-card-id") ?? ""),
@@ -1811,7 +1836,7 @@ test.describe("канбан в production shell", () => {
         column(page, "in_progress").getByTestId(`kanban-card-${progressId}`),
       ).toBeVisible();
       await expect(column(page, "done").getByTestId(`kanban-card-${doneId}`)).toBeVisible();
-      await expect(column(page, "todo").locator('[data-testid^="kanban-card-"]')).toHaveCount(2);
+      await expect(column(page, "todo").locator("[data-card-id]")).toHaveCount(2);
       await expect(page.getByTestId("kanban-count-todo")).toHaveText("2");
       await expect(page.getByTestId("kanban-count-in_progress")).toHaveText("1");
       await expect(page.getByTestId("kanban-count-done")).toHaveText("1");
@@ -2029,7 +2054,11 @@ test.describe("канбан в production shell", () => {
 
       await openButton.focus();
       await page.keyboard.press("Shift+Tab");
+      await expect(page.getByTestId(`kanban-bulk-check-${taskId}`)).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
       await expect(page.getByTestId(`kanban-menu-${taskId}`)).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(page.getByTestId(`kanban-bulk-check-${taskId}`)).toBeFocused();
       await page.keyboard.press("Tab");
       await expect(openButton).toBeFocused();
       await expect(tooltip).toBeVisible();
@@ -2908,15 +2937,11 @@ test.describe("канбан в production shell", () => {
 
       await openKanban(page, projectTitle);
       await expect(page.getByTestId("kanban-count-in_progress")).toHaveText(String(total));
-      await expect(
-        column(page, "in_progress").locator('[data-testid^="kanban-card-"]'),
-      ).toHaveCount(10);
+      await expect(column(page, "in_progress").locator("[data-card-id]")).toHaveCount(10);
       await expect(page.getByTestId("kanban-load-more-in_progress")).toBeVisible();
 
       await page.getByTestId("kanban-load-more-in_progress").click();
-      await expect(
-        column(page, "in_progress").locator('[data-testid^="kanban-card-"]'),
-      ).toHaveCount(total);
+      await expect(column(page, "in_progress").locator("[data-card-id]")).toHaveCount(total);
       await expect(page.getByTestId("kanban-load-more-in_progress")).toHaveCount(0);
       await expect.poll(async () => cardTitles(page, "in_progress")).toEqual(domOrder);
 
@@ -2925,9 +2950,7 @@ test.describe("канбан в production shell", () => {
       await page.reload();
       await expect(page.getByTestId("kanban-view")).toBeVisible();
       await filterByProject(page, projectTitle);
-      await expect(
-        column(page, "in_progress").locator('[data-testid^="kanban-card-"]'),
-      ).toHaveCount(10);
+      await expect(column(page, "in_progress").locator("[data-card-id]")).toHaveCount(10);
       await page.getByTestId("kanban-load-more-in_progress").click();
       await expect.poll(async () => cardTitles(page, "in_progress")).toEqual(domOrder);
       expect(new Set(await cardTitles(page, "in_progress")).size).toBe(total);
@@ -4973,6 +4996,93 @@ test.describe("канбан в production shell", () => {
       await closeCardModal(page);
     });
 
+    test("заголовок карточки обтекает меню и чекбокс справа сверху", async ({ page }) => {
+      const projectTitle = uniqueTitle("Проект обтекания карточки");
+      const taskTitle = uniqueTitle(
+        "Очень длинный заголовок карточки который должен переноситься вокруг элементов управления и занимать освободившееся место",
+      );
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+
+      await openKanban(page, projectTitle);
+
+      const card = page.getByTestId(`kanban-card-${taskId}`);
+      const title = page.getByTestId(`kanban-open-${taskId}`);
+      const menu = page.getByTestId(`kanban-menu-${taskId}`);
+      const checkboxTarget = page.getByTestId(`kanban-bulk-check-target-${taskId}`);
+      const checkbox = page.getByTestId(`kanban-bulk-check-${taskId}`);
+
+      await expect(card).toBeVisible();
+
+      const cardBox = await card.boundingBox();
+      const titleBox = await title.boundingBox();
+      const menuBox = await menu.boundingBox();
+      const targetBox = await checkboxTarget.boundingBox();
+      const checkboxBox = await checkbox.boundingBox();
+      const lines = await textLineRects(title);
+
+      expect(cardBox).not.toBeNull();
+      expect(titleBox).not.toBeNull();
+      expect(menuBox).not.toBeNull();
+      expect(targetBox).not.toBeNull();
+      expect(checkboxBox).not.toBeNull();
+      expect(lines.length).toBeGreaterThan(1);
+
+      if (
+        cardBox === null ||
+        titleBox === null ||
+        menuBox === null ||
+        targetBox === null ||
+        checkboxBox === null ||
+        lines.length < 2
+      ) {
+        return;
+      }
+
+      const firstLine = lines[0];
+      const laterLines = lines.slice(1);
+
+      expect(firstLine).toBeDefined();
+
+      if (firstLine === undefined) {
+        return;
+      }
+
+      // Заголовок начинается в верхней зоне карточки вместе с меню.
+      expect(titleBox.y).toBeCloseTo(menuBox.y, 0);
+      expect(firstLine.y).toBeLessThan(menuBox.y + menuBox.height / 2);
+
+      // Меню прижато к правому верхнему углу карточки.
+      expect(menuBox.y).toBeCloseTo(cardBox.y + 11, 0);
+      expect(menuBox.x + menuBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 13);
+
+      // Чекбокс стоит под меню и выровнен с ним по правому краю.
+      expect(targetBox.y).toBeGreaterThanOrEqual(menuBox.y + menuBox.height - 1);
+      expect(
+        Math.abs(targetBox.x + targetBox.width - (menuBox.x + menuBox.width)),
+      ).toBeLessThanOrEqual(1);
+
+      // Первая строка заканчивается перед float-колонкой, следующие строки
+      // занимают освободившуюся ширину.
+      expect(firstLine.right).toBeLessThanOrEqual(menuBox.x + 1);
+      expect(Math.max(...laterLines.map((line) => line.right))).toBeGreaterThan(
+        firstLine.right + 8,
+      );
+
+      // Кликабельные цели: заголовок/меню — не меньше 40 px, чекбокс — 20 px
+      // внутри 40 px label.
+      expect(titleBox.width).toBeGreaterThanOrEqual(40);
+      expect(titleBox.height).toBeGreaterThanOrEqual(40);
+      expect(menuBox.width).toBeGreaterThanOrEqual(40);
+      expect(menuBox.height).toBeGreaterThanOrEqual(40);
+      expect(targetBox.width).toBeGreaterThanOrEqual(40);
+      expect(targetBox.height).toBeGreaterThanOrEqual(40);
+      expect(checkboxBox.width).toBe(20);
+      expect(checkboxBox.height).toBe(20);
+    });
+
     test("меню не меняет карточку, не обрезается колонкой, clamp и закрытие при scroll", async ({
       page,
     }) => {
@@ -5123,6 +5233,71 @@ test.describe("канбан в production shell", () => {
 
       await expectCardInColumn(page, taskId, "in_progress");
       await expect(page.getByTestId(`kanban-card-menu-${taskId}`)).toHaveCount(0);
+    });
+
+    test("удаляет карточку из меню только после подтверждения и возвращает фокус", async ({
+      page,
+    }) => {
+      const projectTitle = uniqueTitle("Проект удаления карточки");
+      const taskTitle = uniqueTitle("Карточка удаления");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+
+      await openKanban(page, projectTitle);
+
+      const deleteBodies: string[] = [];
+
+      page.on("request", (request) => {
+        if (request.method() !== "POST") {
+          return;
+        }
+
+        const body = request.postDataBuffer()?.toString("utf8") ?? request.postData() ?? "";
+
+        if (body.includes("kanbaner.tasks.task.delete")) {
+          deleteBodies.push(body);
+        }
+      });
+
+      const card = page.getByTestId(`kanban-card-${taskId}`);
+      const trigger = page.getByTestId(`kanban-menu-${taskId}`);
+
+      await expect(card).toBeVisible();
+      await trigger.click();
+      await page
+        .getByTestId(`kanban-card-menu-${taskId}`)
+        .getByRole("menuitem", { name: "Удалить", exact: true })
+        .click();
+
+      const dialog = page.getByTestId("kanban-card-delete-dialog");
+
+      await expect(dialog).toBeVisible();
+      await expect(dialog).toContainText("вместе с подзадачами");
+      expect(deleteBodies).toHaveLength(0);
+
+      await page.getByTestId("kanban-card-delete-cancel").click();
+
+      await expect(dialog).toHaveCount(0);
+      await expect(card).toBeVisible();
+      expect(deleteBodies).toHaveLength(0);
+
+      await trigger.click();
+      await page
+        .getByTestId(`kanban-card-menu-${taskId}`)
+        .getByRole("menuitem", { name: "Удалить", exact: true })
+        .click();
+      await page.getByTestId("kanban-card-delete-confirm").click();
+
+      await expect(dialog).toHaveCount(0);
+      await expect(page.getByTestId(`kanban-card-${taskId}`)).toHaveCount(0);
+      await expect.poll(() => deleteBodies.length).toBe(1);
+      expect(deleteBodies[0]).toContain(taskId);
+      expect(deleteBodies[0]).toContain("expectedVersion");
+      expect(deleteBodies[0]).toContain("confirm");
+      await expect(page.getByTestId("kanban-column-notice")).toContainText("удалена");
+      await expect(page.getByTestId("kanban-quick-add-todo")).toBeFocused();
     });
 
     test("держит desktop-колонки 288 px при resize без отдельной add-column кнопки", async ({
@@ -6018,7 +6193,9 @@ test.describe("канбан в production shell", () => {
     });
     test("интерактивные элементы карточки не меньше 40 px", async ({ page }) => {
       const projectTitle = uniqueTitle("Проект hit targets");
-      const taskTitle = uniqueTitle("Карточка hit targets");
+      const taskTitle = uniqueTitle(
+        "Карточка hit targets с очень длинным заголовком который должен переноситься вокруг элементов управления и занимать освободившееся место",
+      );
 
       await openTaskList(page);
       await createProject(page, projectTitle);
@@ -6048,29 +6225,43 @@ test.describe("канбан в production shell", () => {
       const checkboxTargetBox = await page
         .getByTestId(`kanban-bulk-check-target-${taskId}`)
         .boundingBox();
+      const checkboxBox = await page.getByTestId(`kanban-bulk-check-${taskId}`).boundingBox();
 
-      expect(checkboxTargetBox?.width).toBe(20);
-      expect(checkboxTargetBox?.height).toBe(20);
+      expect(checkboxTargetBox?.width).toBe(40);
+      expect(checkboxTargetBox?.height).toBe(40);
+      expect(checkboxBox?.width).toBe(20);
+      expect(checkboxBox?.height).toBe(20);
       await expect(page.getByTestId(`kanban-drag-${taskId}`)).toHaveCount(0);
 
-      const selectorBox = await page
-        .getByTestId(`kanban-bulk-check-target-${taskId}`)
-        .boundingBox();
       const titleBox = await page.getByTestId(`kanban-open-${taskId}`).boundingBox();
       const menuBox = await page.getByTestId(`kanban-menu-${taskId}`).boundingBox();
       const cardBox = await card.boundingBox();
 
-      expect(selectorBox).not.toBeNull();
+      expect(checkboxTargetBox).not.toBeNull();
       expect(titleBox).not.toBeNull();
       expect(menuBox).not.toBeNull();
       expect(cardBox).not.toBeNull();
 
-      if (selectorBox !== null && titleBox !== null && menuBox !== null && cardBox !== null) {
-        expect(selectorBox.x).toBeLessThan(menuBox.x);
-        expect(selectorBox.y).toBeLessThan(titleBox.y);
-        expect(menuBox.y).toBeLessThan(titleBox.y);
-        expect(titleBox.y).toBeGreaterThanOrEqual(menuBox.y + menuBox.height);
-        expect(titleBox.width).toBeGreaterThanOrEqual(cardBox.width - 24);
+      if (checkboxTargetBox !== null && titleBox !== null && menuBox !== null && cardBox !== null) {
+        expect(menuBox.x + menuBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 13);
+        expect(checkboxTargetBox.y).toBeGreaterThanOrEqual(menuBox.y + menuBox.height - 1);
+        expect(
+          Math.abs(checkboxTargetBox.x + checkboxTargetBox.width - (menuBox.x + menuBox.width)),
+        ).toBeLessThanOrEqual(1);
+        expect(titleBox.y).toBeCloseTo(menuBox.y, 0);
+
+        const lines = await textLineRects(page.getByTestId(`kanban-open-${taskId}`));
+        const firstLine = lines[0];
+
+        expect(lines.length).toBeGreaterThan(1);
+        expect(firstLine).toBeDefined();
+
+        if (firstLine !== undefined) {
+          expect(firstLine.right).toBeLessThanOrEqual(menuBox.x + 1);
+          expect(Math.max(...lines.slice(1).map((line) => line.right))).toBeGreaterThan(
+            firstLine.right + 8,
+          );
+        }
       }
 
       await page.getByTestId(`kanban-menu-${taskId}`).click();
