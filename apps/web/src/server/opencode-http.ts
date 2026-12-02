@@ -7,16 +7,20 @@ import {
 import {
   ATTACHMENT_LIMITS,
   ensureOpenCodeGateway,
+  getTurnRunner,
   isOpenCodeAdmittedTurnID,
+  isOpenCodeGatewayError,
   isOpenCodeTurnID,
   isRecord,
-  OpenCodeGatewayError,
+  isTurnRunnerConflictError,
   OPENCODE_AGENT_ID,
-  streamEvent,
+  toPublicOpenCodeGatewayError,
+  TURN_RUNNER_CONFLICT_MESSAGE,
   type OpenCodeGateway,
   type OpenCodeModelRefView,
   type OpenCodePromptAttachment,
   type OpenCodeSessionRename,
+  type TurnHandle,
 } from "@kanbaner/opencode";
 
 import { parsePromptAttachments } from "./opencode-attachments.ts";
@@ -76,9 +80,12 @@ function failure(code: PluginErrorCode, message: string): Response {
 
 function internalError(error: unknown): Response {
   if (error instanceof PublicHttpError) return failure(error.code, error.message);
-  if (error instanceof OpenCodeGatewayError) {
-    if (error.code === "DEPENDENCY_UNAVAILABLE") gatewayPromise = undefined;
-    return failure(error.code, error.message);
+  if (isOpenCodeGatewayError(error)) {
+    // Structural cross-bundle объект может нести произвольный upstream
+    // message; наружу отдаём только фиксированный публичный текст по code.
+    const safe = toPublicOpenCodeGatewayError(error);
+    if (safe.code === "DEPENDENCY_UNAVAILABLE") gatewayPromise = undefined;
+    return failure(safe.code, safe.message);
   }
   gatewayPromise = undefined;
   return failure("DEPENDENCY_UNAVAILABLE", "OpenCode Service недоступен");
@@ -323,6 +330,9 @@ function ndjson(value: unknown): Uint8Array {
 
 const TITLE_TEXT_MAX_POINTS = 2_000;
 const TITLE_TEXT_MAX_UNITS = 8_192;
+/** Байтовый backpressure для NDJSON: медленный consumer не раздувает память. */
+const NDJSON_HIGH_WATER_MARK = 64 * 1024;
+const NDJSON_MAX_OVERFLOW_BYTES = 512 * 1024;
 
 /**
  * Необязательный источник автоназвания: только bounded display text запроса.
@@ -341,19 +351,16 @@ function titleTextInput(value: unknown): string | undefined {
 export async function handleOpenCodePrompt(sessionID: string, request: Request): Promise<Response> {
   const denied = uiGuard(request);
   if (denied !== null) return denied;
-  let gateway: OpenCodeGateway;
   let text: string;
   let turnID: string | undefined;
   let titleText: string | undefined;
-  let sessionTitle: string | null = null;
   let attachments: readonly OpenCodePromptAttachment[] = [];
-  const abortController = new AbortController();
-  const signal = abortController.signal;
-  const onAbort = (): void => abortController.abort();
-  request.signal.addEventListener("abort", onAbort, { once: true });
-  if (request.signal.aborted) abortController.abort();
-
+  let gateway: OpenCodeGateway;
+  let turn: TurnHandle;
   try {
+    // Request signal влияет только на чтение/валидацию body. После успешной
+    // валидации prompt принадлежит TurnRunner и не зависит от HTTP.
+    if (request.signal.aborted) throw new PublicHttpError("CANCELLED", "Запрос OpenCode отменён");
     const body = await jsonBody(request, ATTACHMENT_LIMITS.maxRequestBytes);
     text = typeof body.text === "string" ? body.text.trim() : "";
     titleText = titleTextInput(body.titleText);
@@ -371,118 +378,85 @@ export async function handleOpenCodePrompt(sessionID: string, request: Request):
       }
       turnID = candidate;
     }
-    if (signal.aborted) throw new PublicHttpError("CANCELLED", "Запрос OpenCode отменён");
+    if (request.signal.aborted) throw new PublicHttpError("CANCELLED", "Запрос OpenCode отменён");
     gateway = await getOpenCodeGateway();
-    if (signal.aborted) throw new PublicHttpError("CANCELLED", "Запрос OpenCode отменён");
-    // Название — best-effort до prompt: контракт метода не бросает, но даже
-    // нарушение контракта не должно отменить сам prompt.
-    if (titleText !== undefined && titleText.trim().length > 0) {
-      try {
-        const ensured = await gateway.ensureSessionTitle(sessionID, titleText, signal);
-        if (ensured !== null && !signal.aborted) sessionTitle = ensured.title;
-      } catch {
-        sessionTitle = null;
-      }
-    }
-    if (signal.aborted) throw new PublicHttpError("CANCELLED", "Запрос OpenCode отменён");
+    if (request.signal.aborted) throw new PublicHttpError("CANCELLED", "Запрос OpenCode отменён");
+    turn = getTurnRunner().open({
+      gateway,
+      sessionID,
+      text,
+      ...(titleText === undefined ? {} : { titleText }),
+      attachments,
+      ...(turnID === undefined ? {} : { turnID }),
+    });
   } catch (error) {
-    request.signal.removeEventListener("abort", onAbort);
+    if (isTurnRunnerConflictError(error)) {
+      // Structural conflict не должен передавать произвольный message.
+      return failure("IDEMPOTENCY_CONFLICT", TURN_RUNNER_CONFLICT_MESSAGE);
+    }
     if (
-      signal.aborted &&
+      request.signal.aborted &&
       !(error instanceof PublicHttpError && error.code === "VALIDATION_ERROR")
     ) {
       return failure("CANCELLED", "Запрос OpenCode отменён");
     }
     return internalError(error);
   }
-  let closed = false;
-  let terminal = false;
-  let finalizing = false;
-  let emittedAny = false;
-  const close = (controller: ReadableStreamDefaultController<Uint8Array>): void => {
-    if (closed) return;
-    closed = true;
-    try {
-      controller.close();
-    } catch {
-      // Поток мог быть уже закрыт отменой.
-    }
-  };
-  const emit = (
-    controller: ReadableStreamDefaultController<Uint8Array>,
-    value: unknown,
-  ): boolean => {
-    if (closed) return false;
-    try {
-      controller.enqueue(ndjson(value));
-      return true;
-    } catch {
-      closed = true;
-      abortController.abort();
-      return false;
-    }
-  };
 
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      try {
-        for await (const event of gateway.prompt(sessionID, text, signal, attachments, turnID)) {
+  const sessionTitle = await turn.prepareTitle();
+  let closed = false;
+  let unsubscribe: (() => void) | undefined;
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        const close = (): void => {
           if (closed) return;
-          const mapped = streamEvent(event);
-          if (mapped === null) continue;
-          emittedAny = true;
-          if (mapped.kind === "finalizing") {
-            // Этап перед canonical lookup: не terminal и не подтверждает результат.
-            finalizing = true;
+          closed = true;
+          unsubscribe?.();
+          unsubscribe = undefined;
+          try {
+            controller.close();
+          } catch {
+            // Поток мог быть уже закрыт отменой.
           }
-          if (mapped.kind === "done" || mapped.kind === "cancelled" || mapped.kind === "error") {
-            terminal = true;
+        };
+        const emit = (value: unknown): void => {
+          if (closed) return;
+          const chunk = ndjson(value);
+          try {
+            controller.enqueue(chunk);
+          } catch {
+            // Ошибка записи в браузер отсоединяет только NDJSON; execution
+            // продолжается без подписчика.
+            close();
+            return;
           }
-          if (!emit(controller, mapped)) return;
-        }
-        if (!terminal && !signal.aborted && !finalizing) {
-          emit(controller, {
-            kind: "error",
-            text: "Не удалось подтвердить результат OpenCode",
-            reason: "unconfirmed",
-          });
-        }
-        close(controller);
-      } catch (error) {
-        if (!closed && !signal.aborted && !terminal) {
-          if (!finalizing && !emittedAny && error instanceof OpenCodeGatewayError) {
-            // Gateway гарантирует: его OpenCodeGatewayError наружу означает
-            // сбой строго до вызова prompt (owned session/subscription), т.е.
-            // server-confirmed non-admission. После начала вызова gateway сам
-            // делает canonical lookup и не выбрасывает pre-admission ошибку.
-            emit(controller, {
-              kind: "error",
-              text: error.message,
-              nonAdmission: true,
-              retryable: error.code === "DEPENDENCY_UNAVAILABLE",
-            });
-          } else if (!finalizing) {
-            // Любая неопределённость после возможного admission безопаснее
-            // как unconfirmed: повтор prompt запрещён. После «Завершаем»
-            // terminal не дублируется: клиент сам трактует оборванный поток
-            // как unconfirmed.
-            emit(controller, {
-              kind: "error",
-              text: "Не удалось подтвердить результат OpenCode",
-              reason: "unconfirmed",
-            });
+          const desired = controller.desiredSize;
+          // desiredSize отражает байтовую очередь (size ниже). Overflow
+          // означает медленного/нечитающего consumer: закрываем только NDJSON,
+          // не abort-я execution.
+          if (desired !== null && desired <= -NDJSON_MAX_OVERFLOW_BYTES) {
+            close();
           }
-        }
-        close(controller);
-      } finally {
-        request.signal.removeEventListener("abort", onAbort);
-      }
+        };
+        unsubscribe = turn.subscribe({
+          onEvent: emit,
+          onEnd: close,
+        });
+        turn.start();
+      },
+      cancel() {
+        // Отмена NDJSON не является execution abort.
+        closed = true;
+        unsubscribe?.();
+        unsubscribe = undefined;
+      },
     },
-    cancel() {
-      closed = true;
-      abortController.abort();
+    {
+      highWaterMark: NDJSON_HIGH_WATER_MARK,
+      size: (chunk) => chunk.byteLength,
     },
-  });
+  );
 
   return new Response(stream, {
     headers: {
@@ -495,6 +469,36 @@ export async function handleOpenCodePrompt(sessionID: string, request: Request):
         : { "x-kanbaner-session-title": encodeURIComponent(sessionTitle) }),
     },
   });
+}
+
+/**
+ * Явный Stop: строгий `{turnID}` и только для known активного/terminal turn.
+ * Unknown/foreign turn не трогает upstream; повторный cancel идемпотентен.
+ */
+export async function handleOpenCodeSessionCancel(
+  sessionID: string,
+  request: Request,
+): Promise<Response> {
+  const denied = uiGuard(request);
+  if (denied !== null) return denied;
+  try {
+    const body = await jsonBody(request, 4 * 1024);
+    const keys = Object.keys(body);
+    if (keys.length !== 1 || keys[0] !== "turnID" || typeof body.turnID !== "string") {
+      throw new PublicHttpError("VALIDATION_ERROR", "Тело запроса должно содержать только turnID");
+    }
+    const turnID = body.turnID;
+    if (!isOpenCodeTurnID(turnID) && !isOpenCodeAdmittedTurnID(turnID)) {
+      throw new PublicHttpError("VALIDATION_ERROR", "Некорректный идентификатор хода");
+    }
+    const result = getTurnRunner().cancel(sessionID, turnID);
+    if (!result.accepted) {
+      return failure("NOT_FOUND", "Ход OpenCode не найден");
+    }
+    return success({ accepted: true, turnID });
+  } catch (error) {
+    return internalError(error);
+  }
 }
 
 export function setOpenCodeGatewayForTests(gateway: OpenCodeGateway | undefined): void {
