@@ -2003,6 +2003,75 @@ describe("OpenCode gateway", () => {
     expect(stream.iterator.return).toHaveBeenCalledTimes(1);
   });
 
+  it("abort до admission не вызывает prompt и не трогает upstream", async () => {
+    const pending = new Promise<IteratorResult<OpenCodeEvent>>(() => undefined);
+    const iterator = {
+      next: vi.fn<() => Promise<IteratorResult<OpenCodeEvent>>>().mockReturnValue(pending),
+      return: vi.fn(async (): Promise<IteratorResult<OpenCodeEvent>> => ({
+        done: true,
+        value: undefined,
+      })),
+    };
+    const prompt = vi.fn(async () => ({ id: "inbox-1", sessionID: "ses-1", delivery: "queue" }));
+    const cancel = vi.fn(async () => undefined);
+    const interrupt = vi.fn(async () => ({ interrupted: true }));
+    const gateway = createOpenCodeGateway(
+      asClient({
+        session: { get: async () => ownedInfo(), prompt, interrupt, inbox: { cancel } },
+        event: { subscribe: () => ({ [Symbol.asyncIterator]: () => iterator }) },
+      }),
+    );
+    const controller = new AbortController();
+
+    const consuming = collect(gateway.prompt("ses-1", "Вопрос", controller.signal));
+    await vi.waitFor(() => expect(iterator.next).toHaveBeenCalled());
+    controller.abort();
+    await consuming;
+
+    expect(prompt).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(interrupt).not.toHaveBeenCalled();
+  });
+
+  it("abort при зависшем admission ограничен по времени и отменяет поздний admitted ID", async () => {
+    const stream = subscription([event("server.connected")]);
+    let admit!: (value: { id: string }) => void;
+    const admission = new Promise<{ id: string }>((resolve) => {
+      admit = resolve;
+    });
+    const prompt = vi.fn(() => admission);
+    const cancelCalls: string[] = [];
+    const cancel = vi.fn(async (input: { sessionID: string; inboxID: string }) => {
+      cancelCalls.push(input.inboxID);
+    });
+    const interrupt = vi.fn(async () => ({ interrupted: true }));
+    const gateway = createOpenCodeGateway(
+      asClient({
+        session: { get: async () => ownedInfo(), prompt, interrupt, inbox: { cancel } },
+        event: { subscribe: () => stream.value },
+      }),
+    );
+    const controller = new AbortController();
+
+    const consuming = collect(gateway.prompt("ses-1", "Вопрос", controller.signal));
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalled());
+    controller.abort();
+    const received = await consuming;
+    expect(received).toEqual([]);
+
+    // Best-effort отмена ушла по client turn ID, не дожидаясь upstream.
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(cancelCalls[0] ?? "").toMatch(/^msg_/u);
+    expect(interrupt).toHaveBeenCalledTimes(1);
+
+    // Поздний admitted ID отменяется отдельно, interrupt не дублируется.
+    admit({ id: "inbox-late" });
+    await vi.waitFor(() =>
+      expect(cancel).toHaveBeenCalledWith({ sessionID: "ses-1", inboxID: "inbox-late" }),
+    );
+    expect(interrupt).toHaveBeenCalledTimes(1);
+  });
+
   describe("listSessions", () => {
     function summaryInfo(id: string, overrides: Record<string, unknown> = {}) {
       return {

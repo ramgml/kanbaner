@@ -71,6 +71,13 @@ const CANONICAL_ATTEMPTS = 3;
 const CANONICAL_DELAY_MS = 50;
 const CANONICAL_DEADLINE_MS = 600;
 /**
+ * Stop во время admission не должен ждать зависший `session.prompt`
+ * бесконечно. Если actual admitted ID не пришёл за это окно, cancellation
+ * выполняется best-effort по client turn ID, а поздний actual ID отменяется
+ * отдельно через уже подписанный Promise.
+ */
+const ADMISSION_ABORT_GRACE_MS = 1_000;
+/**
  * Верхняя граница title preflight. Даже если SDK/Service игнорирует
  * AbortSignal, prompt не должен ждать get/list/update дольше этого времени.
  */
@@ -1209,6 +1216,8 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
       let finalizingEmitted = false;
       let inboxID = requestedTurnID ?? `msg_${randomUUID()}`;
       const clientTurnID = inboxID;
+      const cancelledInboxIDs = new Set<string>();
+      let interruptSent = false;
       let cancellation: Promise<void> | undefined;
       let subscriptionClosed = false;
       const closeSubscription = async (): Promise<void> => {
@@ -1216,13 +1225,31 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
         subscriptionClosed = true;
         await iterator.return?.();
       };
+      /**
+       * Идемпотентная отмена: повторный abort для того же inbox не дублирует
+       * upstream-вызовы. Если Service подменил client ID на admitted ID,
+       * поздний actual ID отменяется отдельным вызовом, а session-wide
+       * interrupt уже не повторяется.
+       */
       const cancelPrompt = (): Promise<void> => {
-        cancellation ??= (async () => {
-          await Promise.allSettled([
-            client.session.inbox.cancel({ sessionID, inboxID }),
-            client.session.interrupt({ sessionID }),
-          ]);
-        })();
+        const target = inboxID;
+        if (cancelledInboxIDs.has(target)) return cancellation ?? Promise.resolve();
+        cancelledInboxIDs.add(target);
+        const operations: Promise<unknown>[] = [
+          client.session.inbox.cancel({ sessionID, inboxID: target }),
+        ];
+        if (!interruptSent) {
+          interruptSent = true;
+          operations.push(client.session.interrupt({ sessionID }));
+        }
+        const settled = Promise.allSettled(operations).then(() => undefined);
+        cancellation =
+          cancellation === undefined
+            ? settled
+            : cancellation.then(
+                () => settled,
+                () => settled,
+              );
         return cancellation;
       };
       const onAbort = (): void => markAborted(aborted);
@@ -1306,7 +1333,7 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
         if (signal.aborted) return;
         promptStarted = true;
         promptAttempted = true;
-        const admitted = await client.session.prompt({
+        const admission = client.session.prompt({
           sessionID,
           id: clientTurnID,
           text,
@@ -1322,6 +1349,33 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
           delivery: "queue",
           metadata: { source: "kanbaner" },
         });
+        // Даже если bounded wait ниже истёк, поздний admitted ID должен
+        // отменить фактический inbox, а не только client ID.
+        void admission.then(
+          (value) => {
+            const actual = stringField(value.id) ?? clientTurnID;
+            if (actual !== inboxID) {
+              inboxID = actual;
+              rememberTurnAlias(sessionID, clientTurnID, actual);
+            }
+            if (signal.aborted) void cancelPrompt();
+          },
+          () => undefined,
+        );
+        const admissionTimeout = Symbol("admission-timeout");
+        const boundedAdmission = abortNotification.then(
+          () =>
+            new Promise<typeof admissionTimeout>((resolve) => {
+              const timer = setTimeout(() => resolve(admissionTimeout), ADMISSION_ABORT_GRACE_MS);
+              (timer as { unref?: () => void }).unref?.();
+              admission.then(
+                () => clearTimeout(timer),
+                () => clearTimeout(timer),
+              );
+            }),
+        );
+        const admitted = await Promise.race([admission, boundedAdmission]);
+        if (admitted === admissionTimeout) return;
         inboxID = stringField(admitted.id) ?? clientTurnID;
         rememberTurnAlias(sessionID, clientTurnID, inboxID);
         if (signal.aborted) return;

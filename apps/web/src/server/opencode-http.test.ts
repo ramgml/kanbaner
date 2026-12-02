@@ -8,6 +8,7 @@ import {
   createOpenCodeGateway,
   OpenCodeGatewayError,
   OPENCODE_MCP_TOOLS,
+  resetTurnRunnerForTests,
   type OpenCodeCatalog,
   type OpenCodeEvent,
   type OpenCodeGateway,
@@ -20,6 +21,7 @@ import {
   handleOpenCodeAttachmentPreview,
   handleOpenCodeCatalog,
   handleOpenCodePrompt,
+  handleOpenCodeSessionCancel,
   handleOpenCodeSessionCreate,
   handleOpenCodeSessionGet,
   handleOpenCodeSessionList,
@@ -123,6 +125,7 @@ function ownedSessionFixture() {
 
 afterEach(() => {
   resetOpenCodeGatewayForTests();
+  resetTurnRunnerForTests();
 });
 
 describe("OpenCode UI HTTP transport", () => {
@@ -460,7 +463,7 @@ describe("OpenCode UI HTTP transport", () => {
     expect(text).not.toContain("secret upstream");
   });
 
-  it("cancel закрывает prompt signal без записи в закрытый stream", async () => {
+  it("reader.cancel отсоединяет только NDJSON и не отменяет execution", async () => {
     let promptSignal: AbortSignal | undefined;
     const mock = gateway({
       prompt: vi.fn(async function* (_sessionID: string, _text: string, signal: AbortSignal) {
@@ -478,7 +481,7 @@ describe("OpenCode UI HTTP transport", () => {
       request("/api/opencode/session/ses-1/prompt", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: "Вопрос" }),
+        body: JSON.stringify({ text: "Вопрос", turnID: "msg_disconnect01" }),
       }),
     );
     if (response.body === null) throw new Error("Stream body is missing");
@@ -487,15 +490,32 @@ describe("OpenCode UI HTTP transport", () => {
     expect(first.done).toBe(false);
     await reader.cancel();
 
-    expect(promptSignal?.aborted).toBe(true);
+    // Disconnect/reload — это только отписка: execution живёт без подписчика.
+    expect(promptSignal?.aborted).toBe(false);
+
+    const cancelled = await handleOpenCodeSessionCancel(
+      "ses-1",
+      request("/api/opencode/session/ses-1/cancel", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ turnID: "msg_disconnect01" }),
+      }),
+    );
+    expect(await body(cancelled)).toEqual({
+      ok: true,
+      data: { accepted: true, turnID: "msg_disconnect01" },
+    });
+    await vi.waitFor(() => expect(promptSignal?.aborted).toBe(true));
   });
 
-  it("abort одновременно с gateway exception всё равно закрывает NDJSON", async () => {
+  it("request abort после старта не отменяет execution", async () => {
+    let promptSignal: AbortSignal | undefined;
     const mock = gateway({
       prompt: vi.fn(async function* (_sessionID: string, _text: string, signal: AbortSignal) {
+        promptSignal = signal;
         yield event("server.connected");
-        await new Promise<void>((_resolve, reject) => {
-          signal.addEventListener("abort", () => reject(new Error("abort race")), { once: true });
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
         });
       }),
     });
@@ -506,15 +526,37 @@ describe("OpenCode UI HTTP transport", () => {
       request("/api/opencode/session/ses-1/prompt", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ text: "Вопрос" }),
+        body: JSON.stringify({ text: "Вопрос", turnID: "msg_requestabort" }),
         signal: controller.signal,
       }),
     );
     if (response.body === null) throw new Error("Stream body is missing");
     const reader = response.body.getReader();
     await reader.read();
+    // Abort HTTP-запроса не должен останавливать уже принятый prompt.
     controller.abort();
+    expect(promptSignal?.aborted).toBe(false);
 
+    const cancelled = await handleOpenCodeSessionCancel(
+      "ses-1",
+      request("/api/opencode/session/ses-1/cancel", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ turnID: "msg_requestabort" }),
+      }),
+    );
+    expect(await body(cancelled)).toEqual({
+      ok: true,
+      data: { accepted: true, turnID: "msg_requestabort" },
+    });
+
+    const decoder = new TextDecoder();
+    const eventLine = await reader.read();
+    expect(eventLine.done).toBe(false);
+    expect(JSON.parse(decoder.decode(eventLine.value))).toEqual({
+      kind: "cancelled",
+      text: "Запрос остановлен",
+    });
     const terminal = await reader.read();
     expect(terminal.done).toBe(true);
   });
@@ -1344,6 +1386,171 @@ describe("OpenCode UI HTTP transport", () => {
       );
       expect(failed.status).toBe(503);
       expect(JSON.stringify(await body(failed))).not.toContain("secret upstream");
+    });
+  });
+
+  describe("session cancel", () => {
+    it("требует UI guard до разбора body", async () => {
+      const response = await handleOpenCodeSessionCancel(
+        "ses-1",
+        new Request("http://localhost/api/opencode/session/ses-1/cancel", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ turnID: "msg_cancel00001" }),
+        }),
+      );
+      expect(response.status).toBe(403);
+    });
+
+    it("принимает только строгий {turnID} и не трогает upstream", async () => {
+      const mock = gateway();
+      setOpenCodeGatewayForTests(mock);
+      const payloads = [
+        {},
+        { turnID: 1 },
+        { turnID: "bad id!" },
+        { turnID: "msg_cancel00001", extra: true },
+        { turnID: "" },
+      ];
+      for (const payload of payloads) {
+        const response = await handleOpenCodeSessionCancel(
+          "ses-1",
+          request("/api/opencode/session/ses-1/cancel", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+        );
+        expect(response.status).toBe(400);
+      }
+    });
+
+    it("unknown и foreign turn дают безопасный 404 без upstream", async () => {
+      const unknown = await handleOpenCodeSessionCancel(
+        "ses-1",
+        request("/api/opencode/session/ses-1/cancel", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ turnID: "msg_unknown00001" }),
+        }),
+      );
+      expect(unknown.status).toBe(404);
+      expect(await body(unknown)).toMatchObject({ ok: false });
+    });
+
+    it("отменяет активный turn, идемпотентен и terminal cancel — no-op", async () => {
+      let promptSignal: AbortSignal | undefined;
+      const prompt = vi.fn(async function* (
+        _sessionID: string,
+        _text: string,
+        signal: AbortSignal,
+      ) {
+        promptSignal = signal;
+        yield event("server.connected");
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      });
+      setOpenCodeGatewayForTests(gateway({ prompt }));
+
+      const response = await handleOpenCodePrompt(
+        "ses-1",
+        request("/api/opencode/session/ses-1/prompt", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text: "Вопрос", turnID: "msg_cancel00001" }),
+        }),
+      );
+      if (response.body === null) throw new Error("Stream body is missing");
+      const reader = response.body.getReader();
+      await reader.read();
+
+      const cancel = (): Promise<Response> =>
+        handleOpenCodeSessionCancel(
+          "ses-1",
+          request("/api/opencode/session/ses-1/cancel", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ turnID: "msg_cancel00001" }),
+          }),
+        );
+
+      const first = await cancel();
+      expect(first.status).toBe(200);
+      expect(await body(first)).toEqual({
+        ok: true,
+        data: { accepted: true, turnID: "msg_cancel00001" },
+      });
+
+      const decoder = new TextDecoder();
+      const eventLine = await reader.read();
+      expect(eventLine.done).toBe(false);
+      expect(JSON.parse(decoder.decode(eventLine.value))).toEqual({
+        kind: "cancelled",
+        text: "Запрос остановлен",
+      });
+      expect((await reader.read()).done).toBe(true);
+      expect(promptSignal?.aborted).toBe(true);
+
+      // Повтор после terminal идемпотентен и не запускает upstream заново.
+      const repeated = await cancel();
+      expect(repeated.status).toBe(200);
+      expect(await body(repeated)).toEqual({
+        ok: true,
+        data: { accepted: true, turnID: "msg_cancel00001" },
+      });
+      expect(prompt).toHaveBeenCalledOnce();
+    });
+
+    it("повторный active prompt не создаёт второй upstream и даёт 409", async () => {
+      let promptSignal: AbortSignal | undefined;
+      const prompt = vi.fn(async function* (
+        _sessionID: string,
+        _text: string,
+        signal: AbortSignal,
+      ) {
+        promptSignal = signal;
+        yield event("server.connected");
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      });
+      setOpenCodeGatewayForTests(gateway({ prompt }));
+
+      const first = await handleOpenCodePrompt(
+        "ses-1",
+        request("/api/opencode/session/ses-1/prompt", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text: "Первый", turnID: "msg_duplicate01" }),
+        }),
+      );
+      const second = await handleOpenCodePrompt(
+        "ses-1",
+        request("/api/opencode/session/ses-1/prompt", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ text: "Повтор", turnID: "msg_duplicate01" }),
+        }),
+      );
+
+      expect(second.status).toBe(409);
+      expect(prompt).toHaveBeenCalledOnce();
+
+      expect(
+        (
+          await handleOpenCodeSessionCancel(
+            "ses-1",
+            request("/api/opencode/session/ses-1/cancel", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ turnID: "msg_duplicate01" }),
+            }),
+          )
+        ).status,
+      ).toBe(200);
+      await first.text();
+      expect(promptSignal?.aborted).toBe(true);
     });
   });
 });
