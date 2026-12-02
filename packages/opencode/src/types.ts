@@ -244,6 +244,12 @@ export function isOpenCodeAdmittedTurnID(value: unknown): value is string {
 
 export type OpenCodeGatewayErrorCode = "NOT_FOUND" | "VALIDATION_ERROR" | "DEPENDENCY_UNAVAILABLE";
 
+const OPENCODE_GATEWAY_ERROR_CODES: ReadonlySet<string> = new Set<OpenCodeGatewayErrorCode>([
+  "NOT_FOUND",
+  "VALIDATION_ERROR",
+  "DEPENDENCY_UNAVAILABLE",
+]);
+
 /** Публичная ошибка адаптера без upstream response, headers и provider settings. */
 export class OpenCodeGatewayError extends Error {
   constructor(
@@ -253,6 +259,23 @@ export class OpenCodeGatewayError extends Error {
     super(message);
     this.name = "OpenCodeGatewayError";
   }
+}
+
+/**
+ * Стабильная проверка без `instanceof`: Next route bundles и HMR могут
+ * загрузить отдельный экземпляр модуля, и тогда класс из другого бандла не
+ * совпадёт по прототипу. Discriminant `name` + допустимый `code` сохраняет
+ * nonAdmission/retryable semantics и маппинг HTTP-статусов.
+ */
+export function isOpenCodeGatewayError(value: unknown): value is OpenCodeGatewayError {
+  if (value instanceof OpenCodeGatewayError) return true;
+  return (
+    isRecord(value) &&
+    value.name === "OpenCodeGatewayError" &&
+    typeof value.message === "string" &&
+    typeof value.code === "string" &&
+    OPENCODE_GATEWAY_ERROR_CODES.has(value.code)
+  );
 }
 
 export type OpenCodeClientFactory = () => Promise<OpenCodeClient>;

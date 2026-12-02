@@ -4,7 +4,8 @@ import type { OpenCodeEvent } from "@opencode/client";
 
 import { streamEvent } from "./gateway.ts";
 import {
-  OpenCodeGatewayError,
+  isOpenCodeGatewayError,
+  isRecord,
   type OpenCodeGateway,
   type OpenCodePromptAttachment,
   type OpenCodeStreamEvent,
@@ -45,8 +46,25 @@ interface TurnEntry {
   status: "active" | "terminal";
   started: boolean;
   preparedTitle: Promise<string | null> | undefined;
-  terminalOutcome: TurnOutcome | undefined;
-  completedAt: number | undefined;
+}
+
+/**
+ * Лёгкая запись после terminal. Заменяет исполняемую entry в карте, чтобы
+ * retention не удерживал text/titleText/attachments (Base64) и gateway.
+ * Для идемпотентного cancel достаточно ID и времени завершения.
+ */
+interface TerminalTurnRecord {
+  readonly sessionID: string;
+  readonly turnID: string;
+  readonly status: "terminal";
+  readonly terminalOutcome: TurnOutcome;
+  readonly completedAt: number;
+}
+
+type TurnRecord = TurnEntry | TerminalTurnRecord;
+
+function isTerminalRecord(record: TurnRecord): record is TerminalTurnRecord {
+  return !("controller" in record);
 }
 
 export interface TurnRunnerOpenInput {
@@ -84,6 +102,8 @@ export interface TurnRunner {
    * Terminal/unknown turn не трогает upstream и не может задеть новый turn.
    */
   cancel(sessionID: string, turnID: string): TurnCancelResult;
+  /** Освобождает таймеры retention; используется процессным reset. */
+  dispose(): void;
 }
 
 /** Второй conflicting/active start не создаёт upstream prompt. */
@@ -92,6 +112,17 @@ export class TurnRunnerConflictError extends Error {
     super(message);
     this.name = "TurnRunnerConflictError";
   }
+}
+
+/**
+ * Стабильная проверка без `instanceof`: HMR/route bundles могут загрузить
+ * отдельный экземпляр модуля, и класс из другого бандла не совпадёт.
+ */
+export function isTurnRunnerConflictError(value: unknown): value is TurnRunnerConflictError {
+  if (value instanceof TurnRunnerConflictError) return true;
+  return (
+    isRecord(value) && value.name === "TurnRunnerConflictError" && typeof value.message === "string"
+  );
 }
 
 function turnKey(sessionID: string, turnID: string): string {
@@ -112,8 +143,9 @@ function isTerminalEvent(event: OpenCodeStreamEvent): boolean {
 
 interface TurnRunnerState {
   readonly activeBySession: Map<string, TurnEntry>;
-  readonly turns: Map<string, TurnEntry>;
+  readonly turns: Map<string, TurnRecord>;
   readonly aliases: Map<string, string>;
+  readonly timers: Set<ReturnType<typeof setTimeout>>;
 }
 
 function createTurnRunnerState(): TurnRunnerState {
@@ -121,40 +153,50 @@ function createTurnRunnerState(): TurnRunnerState {
     activeBySession: new Map(),
     turns: new Map(),
     aliases: new Map(),
+    timers: new Set(),
   };
 }
 
 export function createTurnRunner(): TurnRunner {
   const state = createTurnRunnerState();
 
+  const dropAliasesFor = (canonical: string): void => {
+    for (const [alias, target] of state.aliases) {
+      if (target === canonical) state.aliases.delete(alias);
+    }
+  };
+
   const prune = (): void => {
     const now = Date.now();
-    for (const [key, entry] of state.turns) {
-      if (
-        entry.status === "terminal" &&
-        entry.completedAt !== undefined &&
-        now - entry.completedAt > TERMINAL_TURN_RETENTION_MS
-      ) {
+    for (const [key, record] of state.turns) {
+      if (isTerminalRecord(record) && now - record.completedAt > TERMINAL_TURN_RETENTION_MS) {
         state.turns.delete(key);
-        for (const [alias, canonical] of state.aliases) {
-          if (canonical === key) state.aliases.delete(alias);
-        }
+        dropAliasesFor(key);
       }
     }
     if (state.turns.size <= MAX_RETAINED_TURNS) return;
     const terminal = [...state.turns.entries()]
-      .filter(([, entry]) => entry.status === "terminal")
-      .sort((left, right) => (left[1].completedAt ?? 0) - (right[1].completedAt ?? 0));
+      .filter((entry): entry is [string, TerminalTurnRecord] => isTerminalRecord(entry[1]))
+      .sort((left, right) => left[1].completedAt - right[1].completedAt);
     for (const [key] of terminal) {
       if (state.turns.size <= MAX_RETAINED_TURNS) break;
       state.turns.delete(key);
-      for (const [alias, canonical] of state.aliases) {
-        if (canonical === key) state.aliases.delete(alias);
-      }
+      dropAliasesFor(key);
     }
   };
 
-  const resolveEntry = (sessionID: string, turnID: string): TurnEntry | undefined => {
+  /** Своевременный cleanup: не ждём следующего open/cancel. */
+  const schedulePrune = (completedAt: number): void => {
+    const delay = Math.max(completedAt + TERMINAL_TURN_RETENTION_MS - Date.now(), 0);
+    const timer = setTimeout(() => {
+      state.timers.delete(timer);
+      prune();
+    }, delay);
+    (timer as { unref?: () => void }).unref?.();
+    state.timers.add(timer);
+  };
+
+  const resolveEntry = (sessionID: string, turnID: string): TurnRecord | undefined => {
     const key = turnKey(sessionID, turnID);
     const direct = state.turns.get(key);
     if (direct !== undefined) return direct;
@@ -164,7 +206,12 @@ export function createTurnRunner(): TurnRunner {
 
   const rememberAlias = (entry: TurnEntry, admittedID: string): void => {
     if (admittedID === entry.turnID) return;
-    state.aliases.set(turnKey(entry.sessionID, admittedID), turnKey(entry.sessionID, entry.turnID));
+    const target = turnKey(entry.sessionID, entry.turnID);
+    const aliasKey = turnKey(entry.sessionID, admittedID);
+    // Не перехватываем ID, который уже занят каноническим turn или другим
+    // alias: коллизия не должна перенаправить cancel на чужой execution.
+    if (state.turns.has(aliasKey) || state.aliases.has(aliasKey)) return;
+    state.aliases.set(aliasKey, target);
   };
 
   const emit = (entry: TurnEntry, event: OpenCodeStreamEvent): void => {
@@ -202,14 +249,23 @@ export function createTurnRunner(): TurnRunner {
   ): void => {
     if (entry.status === "terminal") return;
     entry.status = "terminal";
-    entry.terminalOutcome = outcome;
-    entry.completedAt = Date.now();
+    const completedAt = Date.now();
     if (state.activeBySession.get(entry.sessionID) === entry) {
       state.activeBySession.delete(entry.sessionID);
     }
     if (event !== null) emit(entry, event);
     endListeners(entry);
     entry.resolveCompleted();
+    // Заменяем тяжёлую execution entry лёгким tombstone: text/titleText/
+    // attachments (Base64) и gateway больше не удерживаются retention-картой.
+    state.turns.set(turnKey(entry.sessionID, entry.turnID), {
+      sessionID: entry.sessionID,
+      turnID: entry.turnID,
+      status: "terminal",
+      terminalOutcome: outcome,
+      completedAt,
+    });
+    schedulePrune(completedAt);
     prune();
   };
 
@@ -227,7 +283,7 @@ export function createTurnRunner(): TurnRunner {
         finish(entry, "error", null);
         return;
       }
-      if (!finalizing && !emittedAny && error instanceof OpenCodeGatewayError) {
+      if (!finalizing && !emittedAny && isOpenCodeGatewayError(error)) {
         // Gateway гарантирует: его ошибка наружу означает сбой строго до
         // вызова prompt (owned session/subscription) — server-confirmed
         // non-admission.
@@ -294,14 +350,20 @@ export function createTurnRunner(): TurnRunner {
     }
   };
 
+  const isReserved = (sessionID: string, turnID: string): boolean => {
+    const key = turnKey(sessionID, turnID);
+    return state.turns.has(key) || state.aliases.has(key);
+  };
+
   const open = (input: TurnRunnerOpenInput): TurnHandle => {
     prune();
     const turnID = input.turnID ?? `msg_${randomUUID()}`;
-    const key = turnKey(input.sessionID, turnID);
     if (state.activeBySession.has(input.sessionID)) {
       throw new TurnRunnerConflictError();
     }
-    if (state.turns.has(key)) {
+    // Retained terminal turn и его admitted aliases резервируют ID: новый
+    // turn не должен перехватить поздний cancel предыдущего.
+    if (isReserved(input.sessionID, turnID)) {
       throw new TurnRunnerConflictError();
     }
 
@@ -324,11 +386,9 @@ export function createTurnRunner(): TurnRunner {
       status: "active",
       started: false,
       preparedTitle: undefined,
-      terminalOutcome: undefined,
-      completedAt: undefined,
     };
     state.activeBySession.set(input.sessionID, entry);
-    state.turns.set(key, entry);
+    state.turns.set(turnKey(input.sessionID, turnID), entry);
 
     return {
       sessionID: input.sessionID,
@@ -337,6 +397,7 @@ export function createTurnRunner(): TurnRunner {
       completed,
 
       prepareTitle(): Promise<string | null> {
+        if (entry.status === "terminal") return Promise.resolve(null);
         if (entry.preparedTitle !== undefined) return entry.preparedTitle;
         const titleText = entry.titleText;
         if (titleText === undefined || titleText.trim().length === 0) {
@@ -391,13 +452,20 @@ export function createTurnRunner(): TurnRunner {
     open,
     cancel(sessionID, turnID): TurnCancelResult {
       prune();
-      const entry = resolveEntry(sessionID, turnID);
-      if (entry === undefined) return { accepted: false };
+      const record = resolveEntry(sessionID, turnID);
+      if (record === undefined) return { accepted: false };
       // Terminal turn не должен вызывать session-wide interrupt и задевать
       // новый active turn этой же сессии.
-      if (entry.status === "terminal") return { accepted: true };
-      entry.controller.abort();
+      if (record.status === "terminal") return { accepted: true };
+      record.controller.abort();
       return { accepted: true };
+    },
+    dispose(): void {
+      for (const timer of state.timers) clearTimeout(timer);
+      state.timers.clear();
+      state.activeBySession.clear();
+      state.turns.clear();
+      state.aliases.clear();
     },
   };
 }
@@ -421,5 +489,7 @@ export function getTurnRunner(): TurnRunner {
 }
 
 export function resetTurnRunnerForTests(): void {
-  Reflect.deleteProperty(runnerScope(), TURN_RUNNER_KEY);
+  const scope = runnerScope();
+  scope[TURN_RUNNER_KEY]?.dispose();
+  Reflect.deleteProperty(scope, TURN_RUNNER_KEY);
 }

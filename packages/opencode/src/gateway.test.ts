@@ -8,6 +8,7 @@ import type { OpenCodeClient, OpenCodeEvent } from "@opencode/client";
 import { createOpenCodeGateway, streamEvent } from "./gateway.ts";
 import { ATTACHMENT_LIMITS } from "./attachments.ts";
 import { OPENCODE_CATALOG_TOOLS } from "./tool-metadata.ts";
+import { createTurnRunner } from "./turn-runner.ts";
 import { OpenCodeGatewayError } from "./types.ts";
 
 function asClient(value: unknown): OpenCodeClient {
@@ -1836,8 +1837,11 @@ describe("OpenCode gateway", () => {
     await consuming;
 
     expect(lookupSignal?.aborted).toBe(true);
-    expect(cancel).toHaveBeenCalledWith({ sessionID: "ses-1", inboxID: "inbox-1" });
-    expect(interrupt).toHaveBeenCalledWith({ sessionID: "ses-1" });
+    expect(cancel).toHaveBeenCalledWith(
+      { sessionID: "ses-1", inboxID: "inbox-1" },
+      expect.anything(),
+    );
+    expect(interrupt).toHaveBeenCalledWith({ sessionID: "ses-1" }, expect.anything());
   });
 
   it("игнорирует чужой inbox.cancelled после delivered и сохраняет свою отмену", async () => {
@@ -1961,8 +1965,11 @@ describe("OpenCode gateway", () => {
     controller.abort();
     await consuming;
 
-    expect(cancel).toHaveBeenCalledWith({ sessionID: "ses-1", inboxID: "inbox-1" });
-    expect(interrupt).toHaveBeenCalledWith({ sessionID: "ses-1" });
+    expect(cancel).toHaveBeenCalledWith(
+      { sessionID: "ses-1", inboxID: "inbox-1" },
+      expect.anything(),
+    );
+    expect(interrupt).toHaveBeenCalledWith({ sessionID: "ses-1" }, expect.anything());
     expect(iterator.return).toHaveBeenCalledTimes(1);
   });
 
@@ -1998,8 +2005,11 @@ describe("OpenCode gateway", () => {
     admit({ id: "inbox-admitted" });
     await consuming;
 
-    expect(cancel).toHaveBeenCalledWith({ sessionID: "ses-1", inboxID: "inbox-admitted" });
-    expect(interrupt).toHaveBeenCalledWith({ sessionID: "ses-1" });
+    expect(cancel).toHaveBeenCalledWith(
+      { sessionID: "ses-1", inboxID: "inbox-admitted" },
+      expect.anything(),
+    );
+    expect(interrupt).toHaveBeenCalledWith({ sessionID: "ses-1" }, expect.anything());
     expect(stream.iterator.return).toHaveBeenCalledTimes(1);
   });
 
@@ -2067,9 +2077,167 @@ describe("OpenCode gateway", () => {
     // Поздний admitted ID отменяется отдельно, interrupt не дублируется.
     admit({ id: "inbox-late" });
     await vi.waitFor(() =>
-      expect(cancel).toHaveBeenCalledWith({ sessionID: "ses-1", inboxID: "inbox-late" }),
+      expect(cancel).toHaveBeenCalledWith(
+        { sessionID: "ses-1", inboxID: "inbox-late" },
+        expect.anything(),
+      ),
     );
     expect(interrupt).toHaveBeenCalledTimes(1);
+  });
+
+  it("post-admission cancel выполняется даже для совпавшего client ID после 404 speculative", async () => {
+    const stream = subscription([event("server.connected")]);
+    let admit!: (value: { id: string }) => void;
+    const admission = new Promise<{ id: string }>((resolve) => {
+      admit = resolve;
+    });
+    const prompt = vi.fn(() => admission);
+    const cancelCalls: string[] = [];
+    const cancel = vi.fn(async (input: { sessionID: string; inboxID: string }) => {
+      cancelCalls.push(input.inboxID);
+      if (cancelCalls.length === 1) throw { status: 404 };
+    });
+    const interrupt = vi.fn(async () => ({ interrupted: true }));
+    const gateway = createOpenCodeGateway(
+      asClient({
+        session: { get: async () => ownedInfo(), prompt, interrupt, inbox: { cancel } },
+        event: { subscribe: () => stream.value },
+      }),
+    );
+    const controller = new AbortController();
+    const turnID = "msg_same00000001";
+
+    const consuming = collect(gateway.prompt("ses-1", "Вопрос", controller.signal, [], turnID));
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalled());
+    controller.abort();
+    const received = await consuming;
+    expect(received).toEqual([]);
+
+    // Speculative cancel по client ID завершился 404 и был проглочен.
+    expect(cancelCalls).toEqual([turnID]);
+    expect(interrupt).toHaveBeenCalledTimes(1);
+
+    // Поздний fulfilled admission с тем же ID обязан дать ровно один
+    // post-admission inbox.cancel, иначе agent продолжит выполняться после Stop.
+    admit({ id: turnID });
+    await vi.waitFor(() => expect(cancelCalls).toHaveLength(2));
+    expect(cancelCalls).toEqual([turnID, turnID]);
+    expect(interrupt).toHaveBeenCalledTimes(1);
+  });
+
+  it("abort прерывает зависший ownership check и не трогает upstream", async () => {
+    const get = vi.fn(
+      (_input: unknown, options?: { signal?: AbortSignal }) =>
+        new Promise<never>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+            once: true,
+          });
+        }),
+    );
+    const prompt = vi.fn(async () => ({ id: "inbox-1", sessionID: "ses-1", delivery: "queue" }));
+    const cancel = vi.fn(async () => undefined);
+    const interrupt = vi.fn(async () => ({ interrupted: true }));
+    const subscribe = vi.fn();
+    const gateway = createOpenCodeGateway(
+      asClient({
+        session: { get, prompt, interrupt, inbox: { cancel } },
+        event: { subscribe },
+      }),
+    );
+    const controller = new AbortController();
+
+    const consuming = collect(gateway.prompt("ses-1", "Вопрос", controller.signal));
+    await vi.waitFor(() => expect(get).toHaveBeenCalled());
+    controller.abort();
+    const received = await consuming;
+
+    expect(received).toEqual([]);
+    expect(prompt).not.toHaveBeenCalled();
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(interrupt).not.toHaveBeenCalled();
+  });
+
+  it("зависший inbox.cancel/interrupt не удерживает prompt дольше bounded deadline", async () => {
+    const pending = new Promise<IteratorResult<OpenCodeEvent>>(() => undefined);
+    const iterator = {
+      next: vi
+        .fn<() => Promise<IteratorResult<OpenCodeEvent>>>()
+        .mockResolvedValueOnce({ done: false, value: event("server.connected") })
+        .mockReturnValue(pending),
+      return: vi.fn(async (): Promise<IteratorResult<OpenCodeEvent>> => ({
+        done: true,
+        value: undefined,
+      })),
+    };
+    const prompt = vi.fn(async () => ({ id: "inbox-1", sessionID: "ses-1", delivery: "queue" }));
+    // Операции игнорируют signal и никогда не завершаются.
+    const cancel = vi.fn(() => new Promise<void>(() => undefined));
+    const interrupt = vi.fn(() => new Promise<{ interrupted: boolean }>(() => undefined));
+    const gateway = createOpenCodeGateway(
+      asClient({
+        session: { get: async () => ownedInfo(), prompt, interrupt, inbox: { cancel } },
+        event: { subscribe: () => ({ [Symbol.asyncIterator]: () => iterator }) },
+      }),
+    );
+    const controller = new AbortController();
+
+    const consuming = collect(gateway.prompt("ses-1", "Вопрос", controller.signal));
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalled());
+    controller.abort();
+    const started = Date.now();
+    const received = await consuming;
+    const elapsed = Date.now() - started;
+
+    expect(received.map((item) => item.type)).toEqual(["server.connected"]);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(interrupt).toHaveBeenCalledTimes(1);
+    // Deadline (2s) ограничивает ожидание даже для игнорирующих signal операций.
+    expect(elapsed).toBeLessThan(4_000);
+  });
+
+  it("после hung cancel runner освобождает сессию для следующего turn", async () => {
+    const pending = new Promise<IteratorResult<OpenCodeEvent>>(() => undefined);
+    const iterator = {
+      next: vi
+        .fn<() => Promise<IteratorResult<OpenCodeEvent>>>()
+        .mockResolvedValueOnce({ done: false, value: event("server.connected") })
+        .mockReturnValue(pending),
+      return: vi.fn(async (): Promise<IteratorResult<OpenCodeEvent>> => ({
+        done: true,
+        value: undefined,
+      })),
+    };
+    const prompt = vi.fn(async () => ({ id: "inbox-1", sessionID: "ses-1", delivery: "queue" }));
+    const cancel = vi.fn(() => new Promise<void>(() => undefined));
+    const interrupt = vi.fn(() => new Promise<{ interrupted: boolean }>(() => undefined));
+    const gateway = createOpenCodeGateway(
+      asClient({
+        session: { get: async () => ownedInfo(), prompt, interrupt, inbox: { cancel } },
+        event: { subscribe: () => ({ [Symbol.asyncIterator]: () => iterator }) },
+      }),
+    );
+    const runner = createTurnRunner();
+    const turn = runner.open({
+      gateway,
+      sessionID: "ses-1",
+      text: "Вопрос",
+      turnID: "msg_hungcancel1",
+    });
+
+    try {
+      turn.start();
+      await vi.waitFor(() => expect(prompt).toHaveBeenCalled());
+      expect(runner.cancel("ses-1", "msg_hungcancel1")).toEqual({ accepted: true });
+      // Terminal наступает после bounded cancel, а не висит навсегда.
+      await turn.completed;
+
+      expect(() =>
+        runner.open({ gateway, sessionID: "ses-1", text: "Next", turnID: "msg_next000001" }),
+      ).not.toThrow();
+    } finally {
+      runner.dispose();
+    }
   });
 
   describe("listSessions", () => {
@@ -2618,12 +2786,15 @@ describe("OpenCode gateway", () => {
         event("session.inbox.delivered", { sessionID: "ses-1", inboxID: "inbox-1" }),
         event("session.execution.succeeded", { sessionID: "ses-1" }),
       ]);
-      // Preflight идёт с внутренним signal, prompt — без options.
-      const get = vi.fn((_input: unknown, options?: { signal?: AbortSignal }) =>
-        options?.signal === undefined
-          ? Promise.resolve(ownedInfo())
-          : new Promise<unknown>(() => undefined),
-      );
+      // Preflight идёт с внутренним signal, prompt — с execution signal.
+      // Первый get (preflight) зависает, второй (ownership prompt) отвечает.
+      let getCalls = 0;
+      const get = vi.fn(() => {
+        getCalls += 1;
+        return getCalls === 1
+          ? new Promise<unknown>(() => undefined)
+          : Promise.resolve(ownedInfo());
+      });
       const gateway = createOpenCodeGateway(
         promptClient(stream, async () => canonicalTurn("inbox-1", completedAssistant()), {
           get,
@@ -2632,6 +2803,10 @@ describe("OpenCode gateway", () => {
       );
 
       const preflight = gateway.ensureSessionTitle("ses-1", "Новая задача");
+      // Гарантируем, что зависший get принадлежит preflight, а ownership
+      // check prompt получает уже второй вызов. Иначе prompt сам повиснет
+      // на первом get и тест перестанет проверять неблокирующий preflight.
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(1));
       const received = await collect(
         gateway.prompt("ses-1", "Новая задача", new AbortController().signal),
       );

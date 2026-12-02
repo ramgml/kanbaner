@@ -11,6 +11,7 @@ import { OPENCODE_CATALOG_TOOLS } from "./tool-metadata.ts";
 import {
   isOpenCodeAdmittedTurnID,
   isRecord,
+  isOpenCodeGatewayError,
   isOpenCodeTurnID,
   OpenCodeGatewayError,
   stringField,
@@ -77,6 +78,14 @@ const CANONICAL_DEADLINE_MS = 600;
  * отдельно через уже подписанный Promise.
  */
 const ADMISSION_ABORT_GRACE_MS = 1_000;
+/**
+ * Жёсткий deadline caller-visible cancel/interrupt. Отдельный AbortController
+ * не использует уже aborted execution signal; запрос отменяется по таймеру, а
+ * Promise.race ограничивает ожидание даже если SDK игнорирует signal. Слот
+ * сессии удерживается до этого deadline, поэтому новый prompt не стартует,
+ * пока отмена ещё в полёте.
+ */
+const CANCEL_DEADLINE_MS = 2_000;
 /**
  * Верхняя граница title preflight. Даже если SDK/Service игнорирует
  * AbortSignal, prompt не должен ждать get/list/update дольше этого времени.
@@ -541,7 +550,7 @@ export function streamEvent(event: OpenCodeEvent) {
 }
 
 function gatewayError(error: unknown): OpenCodeGatewayError {
-  if (error instanceof OpenCodeGatewayError) return error;
+  if (isOpenCodeGatewayError(error)) return error;
   if (isRecord(error)) {
     const status =
       typeof error.status === "number"
@@ -1201,7 +1210,15 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
       if (requestedTurnID !== undefined && !isOpenCodeTurnID(requestedTurnID)) {
         throw new OpenCodeGatewayError("VALIDATION_ERROR", "Некорректный идентификатор хода");
       }
-      await ownedSession(client, sessionID);
+      if (signal.aborted) return;
+      // Ownership check обязан реагировать на Stop: зависший session.get не
+      // должен удерживать turn active после explicit cancel.
+      try {
+        await ownedSession(client, sessionID, signal);
+      } catch (error) {
+        if (signal.aborted) return;
+        throw error;
+      }
       if (signal.aborted) return;
 
       const subscription = client.event.subscribe();
@@ -1216,7 +1233,10 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
       let finalizingEmitted = false;
       let inboxID = requestedTurnID ?? `msg_${randomUUID()}`;
       const clientTurnID = inboxID;
-      const cancelledInboxIDs = new Set<string>();
+      let admissionSettled = false;
+      let admittedInboxID: string | undefined;
+      let speculativeCancelled = false;
+      let postAdmissionCancelled = false;
       let interruptSent = false;
       let cancellation: Promise<void> | undefined;
       let subscriptionClosed = false;
@@ -1226,31 +1246,82 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
         await iterator.return?.();
       };
       /**
-       * Идемпотентная отмена: повторный abort для того же inbox не дублирует
-       * upstream-вызовы. Если Service подменил client ID на admitted ID,
-       * поздний actual ID отменяется отдельным вызовом, а session-wide
-       * interrupt уже не повторяется.
+       * Один bounded upstream-вызов отмены. Собственный AbortController
+       * (не execution signal) срабатывает по CANCEL_DEADLINE_MS, а
+       * Promise.race ограничивает ожидание, даже если SDK игнорирует signal.
+       * Поздний settle безопасен: rejection уже обработан.
        */
-      const cancelPrompt = (): Promise<void> => {
-        const target = inboxID;
-        if (cancelledInboxIDs.has(target)) return cancellation ?? Promise.resolve();
-        cancelledInboxIDs.add(target);
+      const boundedCancelOperation = (operation: (signal: AbortSignal) => Promise<unknown>) => {
+        const controller = new AbortController();
+        let release!: () => void;
+        const deadline = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const timer = setTimeout(() => {
+          controller.abort();
+          release();
+        }, CANCEL_DEADLINE_MS);
+        (timer as { unref?: () => void }).unref?.();
+        const started = operation(controller.signal).catch(() => undefined);
+        return Promise.race([started, deadline]).finally(() => {
+          clearTimeout(timer);
+          controller.abort();
+        });
+      };
+      const chainCancellation = (settled: Promise<unknown>): Promise<void> => {
+        const normalized = settled.then(
+          () => undefined,
+          () => undefined,
+        );
+        cancellation =
+          cancellation === undefined
+            ? normalized
+            : cancellation.then(
+                () => normalized,
+                () => normalized,
+              );
+        return cancellation;
+      };
+      const runCancel = (target: string): Promise<void> => {
         const operations: Promise<unknown>[] = [
-          client.session.inbox.cancel({ sessionID, inboxID: target }),
+          boundedCancelOperation((requestSignal) =>
+            client.session.inbox.cancel({ sessionID, inboxID: target }, { signal: requestSignal }),
+          ),
         ];
         if (!interruptSent) {
           interruptSent = true;
-          operations.push(client.session.interrupt({ sessionID }));
+          operations.push(
+            boundedCancelOperation((requestSignal) =>
+              client.session.interrupt({ sessionID }, { signal: requestSignal }),
+            ),
+          );
         }
-        const settled = Promise.allSettled(operations).then(() => undefined);
-        cancellation =
-          cancellation === undefined
-            ? settled
-            : cancellation.then(
-                () => settled,
-                () => settled,
-              );
-        return cancellation;
+        return chainCancellation(Promise.allSettled(operations));
+      };
+      /**
+       * Speculative cancel до подтверждения admission: client ID мог ещё не
+       * превратиться в inbox. После позднего fulfilled admission обязательна
+       * отдельная post-admission отмена фактического ID, даже если он совпал
+       * с client ID; interrupt при этом повторно не отправляется.
+       */
+      const cancelSpeculative = (): Promise<void> => {
+        if (speculativeCancelled) return cancellation ?? Promise.resolve();
+        speculativeCancelled = true;
+        return runCancel(clientTurnID);
+      };
+      const cancelAdmitted = (actualID: string): Promise<void> => {
+        if (postAdmissionCancelled) return cancellation ?? Promise.resolve();
+        postAdmissionCancelled = true;
+        return runCancel(actualID);
+      };
+      /** Дожидается всех chained отмен, включая добавленные late admission. */
+      const awaitCancellations = async (): Promise<void> => {
+        for (;;) {
+          const current = cancellation;
+          if (current === undefined) return;
+          await current;
+          if (cancellation === current) return;
+        }
       };
       const onAbort = (): void => markAborted(aborted);
       signal.addEventListener("abort", onAbort, { once: true });
@@ -1353,14 +1424,21 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
         // отменить фактический inbox, а не только client ID.
         void admission.then(
           (value) => {
+            admissionSettled = true;
             const actual = stringField(value.id) ?? clientTurnID;
+            admittedInboxID = actual;
             if (actual !== inboxID) {
               inboxID = actual;
               rememberTurnAlias(sessionID, clientTurnID, actual);
             }
-            if (signal.aborted) void cancelPrompt();
+            // Подтверждённый admission всегда даёт ровно один post-admission
+            // cancel(actualID), даже если actualID === clientTurnID и
+            // speculative cancel уже отправлялся (возможно, с 404).
+            if (signal.aborted) void cancelAdmitted(actual);
           },
-          () => undefined,
+          () => {
+            admissionSettled = true;
+          },
         );
         const admissionTimeout = Symbol("admission-timeout");
         const boundedAdmission = abortNotification.then(
@@ -1376,7 +1454,9 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
         );
         const admitted = await Promise.race([admission, boundedAdmission]);
         if (admitted === admissionTimeout) return;
+        admissionSettled = true;
         inboxID = stringField(admitted.id) ?? clientTurnID;
+        admittedInboxID = inboxID;
         rememberTurnAlias(sessionID, clientTurnID, inboxID);
         if (signal.aborted) return;
         if (requestedTurnID !== undefined && inboxID !== requestedTurnID) {
@@ -1472,7 +1552,16 @@ export function createOpenCodeGateway(client: OpenCodeClient): OpenCodeGateway {
         throw gatewayError(error);
       } finally {
         signal.removeEventListener("abort", onAbort);
-        if (signal.aborted && promptStarted) await cancelPrompt();
+        if (signal.aborted && promptStarted) {
+          // Слот сессии удерживается до завершения bounded cancel: новый
+          // prompt не должен стартовать, пока отмена предыдущего в полёте.
+          if (admissionSettled && admittedInboxID !== undefined) {
+            void cancelAdmitted(admittedInboxID);
+          } else {
+            void cancelSpeculative();
+          }
+          await awaitCancellations();
+        }
         await closeSubscription();
       }
     },

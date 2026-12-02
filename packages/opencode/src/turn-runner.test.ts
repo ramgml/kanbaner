@@ -6,10 +6,16 @@ import type { OpenCodeEvent } from "@opencode/client";
 import {
   createTurnRunner,
   getTurnRunner,
+  isTurnRunnerConflictError,
   resetTurnRunnerForTests,
   TurnRunnerConflictError,
 } from "./turn-runner.ts";
-import { OpenCodeGatewayError, type OpenCodeGateway, type OpenCodeStreamEvent } from "./types.ts";
+import {
+  isOpenCodeGatewayError,
+  OpenCodeGatewayError,
+  type OpenCodeGateway,
+  type OpenCodeStreamEvent,
+} from "./types.ts";
 
 function event(type: string, data: Record<string, unknown> = {}): OpenCodeEvent {
   return { id: `event-${type}`, created: 1, type, data } as OpenCodeEvent;
@@ -277,6 +283,80 @@ describe("OpenCode TurnRunner", () => {
     await second.completed;
   });
 
+  it("retained admitted alias резервирует ID и не перехватывается новым turn", async () => {
+    const prompt = vi.fn(async function* () {
+      yield event("kanbaner.turn.admitted", { sessionID: "ses-1", turnID: "msg_server00002" });
+      yield event("session.execution.succeeded", { sessionID: "ses-1" });
+    });
+    const runner = createTurnRunner();
+    const first = runner.open({
+      gateway: asGateway({ prompt }),
+      sessionID: "ses-1",
+      text: "Первый",
+      turnID: "msg_client00002",
+    });
+    first.start();
+    await first.completed;
+
+    // Поздний cancel по admitted ID должен оставаться no-op первого turn,
+    // а не находить новый turn, открытый с тем же client ID.
+    expect(() =>
+      runner.open({
+        gateway: noopGateway(),
+        sessionID: "ses-1",
+        text: "Второй",
+        turnID: "msg_server00002",
+      }),
+    ).toThrow(TurnRunnerConflictError);
+    expect(runner.cancel("ses-1", "msg_server00002")).toEqual({ accepted: true });
+    expect(prompt).toHaveBeenCalledOnce();
+    runner.dispose();
+  });
+
+  it("terminal tombstone освобождает ID по retention-таймеру", async () => {
+    vi.useFakeTimers();
+    const runner = createTurnRunner();
+    try {
+      const prompt = vi.fn(async function* () {
+        yield event("kanbaner.turn.admitted", { sessionID: "ses-1", turnID: "msg_server00003" });
+        yield event("session.execution.succeeded", { sessionID: "ses-1" });
+      });
+      const first = runner.open({
+        gateway: asGateway({ prompt }),
+        sessionID: "ses-1",
+        text: "Первый",
+        turnID: "msg_client00003",
+      });
+      first.start();
+      await first.completed;
+
+      // Пока retention активен, и client, и admitted ID заняты tombstone/alias.
+      expect(() =>
+        runner.open({
+          gateway: noopGateway(),
+          sessionID: "ses-1",
+          text: "Повтор",
+          turnID: "msg_client00003",
+        }),
+      ).toThrow(TurnRunnerConflictError);
+
+      // Cleanup выполняется таймером, а не только следующим open/cancel.
+      await vi.advanceTimersByTimeAsync(10 * 60_000 + 1);
+
+      expect(() =>
+        runner.open({
+          gateway: noopGateway(),
+          sessionID: "ses-1",
+          text: "После retention",
+          turnID: "msg_server00003",
+        }),
+      ).not.toThrow();
+    } finally {
+      runner.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("unknown/foreign cancel не находит turn", () => {
     const runner = createTurnRunner();
     expect(runner.cancel("ses-1", "msg_unknown00001")).toEqual({ accepted: false });
@@ -306,6 +386,60 @@ describe("OpenCode TurnRunner", () => {
         retryable: true,
       },
     ]);
+  });
+
+  it("распознаёт cross-bundle gateway error по discriminant, без instanceof", async () => {
+    const prompt = vi.fn(async function* () {
+      // Имитация ошибки из другого module instance/HMR-бандла.
+      throw {
+        name: "OpenCodeGatewayError",
+        code: "DEPENDENCY_UNAVAILABLE",
+        message: "OpenCode Service недоступен",
+      };
+    });
+    const runner = createTurnRunner();
+    const turn = runner.open({
+      gateway: asGateway({ prompt }),
+      sessionID: "ses-1",
+      text: "Вопрос",
+      turnID: "msg_runner000011",
+    });
+    const { trace } = subscribe(turn);
+    turn.start();
+    await turn.completed;
+
+    expect(trace.events).toEqual([
+      {
+        kind: "error",
+        text: "OpenCode Service недоступен",
+        nonAdmission: true,
+        retryable: true,
+      },
+    ]);
+    runner.dispose();
+  });
+
+  it("стабильные discriminant-проверки не зависят от identity класса", () => {
+    expect(isTurnRunnerConflictError({ name: "TurnRunnerConflictError", message: "busy" })).toBe(
+      true,
+    );
+    expect(isTurnRunnerConflictError(new TurnRunnerConflictError())).toBe(true);
+    expect(isTurnRunnerConflictError({ name: "Error", message: "busy" })).toBe(false);
+    expect(
+      isOpenCodeGatewayError({
+        name: "OpenCodeGatewayError",
+        code: "DEPENDENCY_UNAVAILABLE",
+        message: "down",
+      }),
+    ).toBe(true);
+    expect(
+      isOpenCodeGatewayError({
+        name: "OpenCodeGatewayError",
+        code: "NOT_A_CODE",
+        message: "down",
+      }),
+    ).toBe(false);
+    expect(isOpenCodeGatewayError(new OpenCodeGatewayError("NOT_FOUND", "missing"))).toBe(true);
   });
 
   it("getTurnRunner возвращает process singleton, reset создаёт новый", () => {

@@ -561,6 +561,53 @@ describe("OpenCode UI HTTP transport", () => {
     expect(terminal.done).toBe(true);
   });
 
+  it("медленный consumer не раздувает NDJSON-буфер и не отменяет execution", async () => {
+    let finished = false;
+    let promptSignal: AbortSignal | undefined;
+    const delta = "x".repeat(64 * 1024);
+    const mock = gateway({
+      prompt: vi.fn(async function* (_sessionID: string, _text: string, signal: AbortSignal) {
+        promptSignal = signal;
+        // Runner не запрашивает событие после terminal, поэтому завершение
+        // фиксируем в finally, а не после последнего yield.
+        try {
+          for (let ordinal = 0; ordinal < 64; ordinal += 1) {
+            yield event("session.text.delta", {
+              sessionID: "ses-1",
+              assistantMessageID: "message-1",
+              ordinal,
+              delta,
+            });
+          }
+          yield event("session.execution.succeeded", { sessionID: "ses-1" });
+        } finally {
+          finished = true;
+        }
+      }),
+    });
+    setOpenCodeGatewayForTests(mock);
+
+    const response = await handleOpenCodePrompt(
+      "ses-1",
+      request("/api/opencode/session/ses-1/prompt", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "Вопрос", turnID: "msg_slowreader01" }),
+      }),
+    );
+
+    // Не читаем body: execution должен завершиться без подписчика.
+    await vi.waitFor(() => expect(finished).toBe(true));
+    expect(promptSignal?.aborted).toBe(false);
+
+    // Из потока доступен только bounded prefix: overflow отсоединил NDJSON,
+    // а не отменил execution и не удержал все 4 MiB событий.
+    const text = await response.text();
+    const lines = text.trim().length === 0 ? [] : text.trim().split("\n");
+    expect(lines.length).toBeLessThan(64);
+    expect(text.length).toBeLessThan(2 * 1024 * 1024);
+  });
+
   it("stream exception превращается в unconfirmed ошибку без upstream message", async () => {
     const mock = gateway({
       prompt: vi.fn(async function* () {

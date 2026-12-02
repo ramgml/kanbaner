@@ -9,11 +9,11 @@ import {
   ensureOpenCodeGateway,
   getTurnRunner,
   isOpenCodeAdmittedTurnID,
+  isOpenCodeGatewayError,
   isOpenCodeTurnID,
   isRecord,
-  OpenCodeGatewayError,
+  isTurnRunnerConflictError,
   OPENCODE_AGENT_ID,
-  TurnRunnerConflictError,
   type OpenCodeGateway,
   type OpenCodeModelRefView,
   type OpenCodePromptAttachment,
@@ -78,7 +78,7 @@ function failure(code: PluginErrorCode, message: string): Response {
 
 function internalError(error: unknown): Response {
   if (error instanceof PublicHttpError) return failure(error.code, error.message);
-  if (error instanceof OpenCodeGatewayError) {
+  if (isOpenCodeGatewayError(error)) {
     if (error.code === "DEPENDENCY_UNAVAILABLE") gatewayPromise = undefined;
     return failure(error.code, error.message);
   }
@@ -325,6 +325,9 @@ function ndjson(value: unknown): Uint8Array {
 
 const TITLE_TEXT_MAX_POINTS = 2_000;
 const TITLE_TEXT_MAX_UNITS = 8_192;
+/** Байтовый backpressure для NDJSON: медленный consumer не раздувает память. */
+const NDJSON_HIGH_WATER_MARK = 64 * 1024;
+const NDJSON_MAX_OVERFLOW_BYTES = 512 * 1024;
 
 /**
  * Необязательный источник автоназвания: только bounded display text запроса.
@@ -382,7 +385,7 @@ export async function handleOpenCodePrompt(sessionID: string, request: Request):
       ...(turnID === undefined ? {} : { turnID }),
     });
   } catch (error) {
-    if (error instanceof TurnRunnerConflictError) {
+    if (isTurnRunnerConflictError(error)) {
       return failure("IDEMPOTENCY_CONFLICT", error.message);
     }
     if (
@@ -397,49 +400,57 @@ export async function handleOpenCodePrompt(sessionID: string, request: Request):
   const sessionTitle = await turn.prepareTitle();
   let closed = false;
   let unsubscribe: (() => void) | undefined;
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      const close = (): void => {
-        if (closed) return;
-        closed = true;
-        unsubscribe?.();
-        unsubscribe = undefined;
-        try {
-          controller.close();
-        } catch {
-          // Поток мог быть уже закрыт отменой.
-        }
-      };
-      const emit = (value: unknown): void => {
-        if (closed) return;
-        try {
-          controller.enqueue(ndjson(value));
-        } catch {
-          // Ошибка записи в браузер отсоединяет только NDJSON; execution
-          // продолжается без подписчика.
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        const close = (): void => {
+          if (closed) return;
           closed = true;
           unsubscribe?.();
           unsubscribe = undefined;
           try {
             controller.close();
           } catch {
-            // Поток уже недоступен.
+            // Поток мог быть уже закрыт отменой.
           }
-        }
-      };
-      unsubscribe = turn.subscribe({
-        onEvent: emit,
-        onEnd: close,
-      });
-      turn.start();
+        };
+        const emit = (value: unknown): void => {
+          if (closed) return;
+          const chunk = ndjson(value);
+          try {
+            controller.enqueue(chunk);
+          } catch {
+            // Ошибка записи в браузер отсоединяет только NDJSON; execution
+            // продолжается без подписчика.
+            close();
+            return;
+          }
+          const desired = controller.desiredSize;
+          // desiredSize отражает байтовую очередь (size ниже). Overflow
+          // означает медленного/нечитающего consumer: закрываем только NDJSON,
+          // не abort-я execution.
+          if (desired !== null && desired <= -NDJSON_MAX_OVERFLOW_BYTES) {
+            close();
+          }
+        };
+        unsubscribe = turn.subscribe({
+          onEvent: emit,
+          onEnd: close,
+        });
+        turn.start();
+      },
+      cancel() {
+        // Отмена NDJSON не является execution abort.
+        closed = true;
+        unsubscribe?.();
+        unsubscribe = undefined;
+      },
     },
-    cancel() {
-      // Отмена NDJSON не является execution abort.
-      closed = true;
-      unsubscribe?.();
-      unsubscribe = undefined;
+    {
+      highWaterMark: NDJSON_HIGH_WATER_MARK,
+      size: (chunk) => chunk.byteLength,
     },
-  });
+  );
 
   return new Response(stream, {
     headers: {
