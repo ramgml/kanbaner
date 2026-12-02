@@ -5005,6 +5005,11 @@ test.describe("канбан в production shell", () => {
       await openTaskList(page);
       await createProject(page, projectTitle);
       const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+      const shortTaskId = await createTask(page, {
+        projectTitle,
+        title: "Короткая",
+        status: "todo",
+      });
 
       await openKanban(page, projectTitle);
 
@@ -5042,7 +5047,6 @@ test.describe("канбан в production shell", () => {
       }
 
       const firstLine = lines[0];
-      const laterLines = lines.slice(1);
 
       expect(firstLine).toBeDefined();
 
@@ -5064,12 +5068,58 @@ test.describe("канбан в production shell", () => {
         Math.abs(targetBox.x + targetBox.width - (menuBox.x + menuBox.width)),
       ).toBeLessThanOrEqual(1);
 
-      // Первая строка заканчивается перед float-колонкой, следующие строки
-      // занимают освободившуюся ширину.
+      // Первая строка заканчивается перед float-колонкой, а строки НИЖЕ
+      // controls действительно занимают освободившуюся ширину: это доказывает
+      // обтекание, а не просто наличие длинного заголовка.
       expect(firstLine.right).toBeLessThanOrEqual(menuBox.x + 1);
-      expect(Math.max(...laterLines.map((line) => line.right))).toBeGreaterThan(
-        firstLine.right + 8,
+
+      const belowControls = lines.filter((line) => line.y >= targetBox.y + targetBox.height - 1);
+
+      expect(belowControls.length).toBeGreaterThan(0);
+
+      for (const line of belowControls) {
+        expect(Math.abs(line.x - titleBox.x)).toBeLessThanOrEqual(1);
+      }
+
+      expect(Math.max(...belowControls.map((line) => line.right))).toBeGreaterThan(menuBox.x + 1);
+
+      // Заголовок и header используют flow-root, поэтому короткий title не
+      // выходит за пределы карточки и не заезжает под float.
+      expect(await computedCssOf(page.getByTestId(`kanban-card-header-${taskId}`), "display")).toBe(
+        "flow-root",
       );
+
+      const shortCard = page.getByTestId(`kanban-card-${shortTaskId}`);
+      const shortTitle = page.getByTestId(`kanban-open-${shortTaskId}`);
+      const shortMenu = page.getByTestId(`kanban-menu-${shortTaskId}`);
+      const shortCardBox = await shortCard.boundingBox();
+      const shortTitleBox = await shortTitle.boundingBox();
+      const shortMenuBox = await shortMenu.boundingBox();
+      const shortLines = await textLineRects(shortTitle);
+
+      expect(shortCardBox).not.toBeNull();
+      expect(shortTitleBox).not.toBeNull();
+      expect(shortMenuBox).not.toBeNull();
+      expect(shortLines.length).toBe(1);
+
+      if (
+        shortCardBox !== null &&
+        shortTitleBox !== null &&
+        shortMenuBox !== null &&
+        shortLines.length === 1
+      ) {
+        const shortLine = shortLines[0];
+
+        expect(shortLine).toBeDefined();
+
+        if (shortLine !== undefined) {
+          expect(shortLine.right).toBeLessThanOrEqual(shortMenuBox.x + 1);
+          expect(shortLine.x).toBeGreaterThanOrEqual(shortTitleBox.x - 1);
+          expect(shortTitleBox.x + shortTitleBox.width).toBeLessThanOrEqual(
+            shortCardBox.x + shortCardBox.width,
+          );
+        }
+      }
 
       // Кликабельные цели: заголовок/меню — не меньше 40 px, чекбокс — 20 px
       // внутри 40 px label.
@@ -6204,6 +6254,11 @@ test.describe("канбан в production shell", () => {
         title: taskTitle,
         status: "todo",
       });
+      const shortTaskId = await createTask(page, {
+        projectTitle,
+        title: "Короткая",
+        status: "todo",
+      });
 
       await openKanban(page, projectTitle);
 
@@ -6258,8 +6313,57 @@ test.describe("канбан в production shell", () => {
 
         if (firstLine !== undefined) {
           expect(firstLine.right).toBeLessThanOrEqual(menuBox.x + 1);
-          expect(Math.max(...lines.slice(1).map((line) => line.right))).toBeGreaterThan(
-            firstLine.right + 8,
+
+          const belowControls = lines.filter(
+            (line) => line.y >= checkboxTargetBox.y + checkboxTargetBox.height - 1,
+          );
+
+          expect(belowControls.length).toBeGreaterThan(0);
+
+          for (const line of belowControls) {
+            expect(Math.abs(line.x - titleBox.x)).toBeLessThanOrEqual(1);
+          }
+
+          expect(Math.max(...belowControls.map((line) => line.right))).toBeGreaterThan(
+            menuBox.x + 1,
+          );
+        }
+      }
+
+      // Короткий заголовок остаётся внутри карточки и не заезжает под float,
+      // а header использует flow-root.
+      expect(await computedCssOf(page.getByTestId(`kanban-card-header-${taskId}`), "display")).toBe(
+        "flow-root",
+      );
+
+      const shortCard = page.getByTestId(`kanban-card-${shortTaskId}`);
+      const shortTitle = page.getByTestId(`kanban-open-${shortTaskId}`);
+      const shortMenu = page.getByTestId(`kanban-menu-${shortTaskId}`);
+      const shortCardBox = await shortCard.boundingBox();
+      const shortTitleBox = await shortTitle.boundingBox();
+      const shortMenuBox = await shortMenu.boundingBox();
+      const shortLines = await textLineRects(shortTitle);
+
+      expect(shortCardBox).not.toBeNull();
+      expect(shortTitleBox).not.toBeNull();
+      expect(shortMenuBox).not.toBeNull();
+      expect(shortLines.length).toBe(1);
+
+      if (
+        shortCardBox !== null &&
+        shortTitleBox !== null &&
+        shortMenuBox !== null &&
+        shortLines.length === 1
+      ) {
+        const shortLine = shortLines[0];
+
+        expect(shortLine).toBeDefined();
+
+        if (shortLine !== undefined) {
+          expect(shortLine.right).toBeLessThanOrEqual(shortMenuBox.x + 1);
+          expect(shortLine.x).toBeGreaterThanOrEqual(shortTitleBox.x - 1);
+          expect(shortTitleBox.x + shortTitleBox.width).toBeLessThanOrEqual(
+            shortCardBox.x + shortCardBox.width,
           );
         }
       }

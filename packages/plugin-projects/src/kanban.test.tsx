@@ -3278,6 +3278,316 @@ describe("удаление карточки из меню", () => {
       expect(screen.getByTestId("kanban-open-b")).toHaveFocus();
     });
   });
+
+  it("смена проекта закрывает диалог удаления задачи старого проекта", async () => {
+    const secondProject: Project = {
+      ...project,
+      id: "project-2",
+      title: "Проект два",
+    };
+    const board: FakeBoard = {
+      projects: [project, secondProject],
+      tasks: [
+        makeTask("a", { status: "todo" }),
+        makeTask("b", { projectId: "project-2", status: "todo" }),
+      ],
+    };
+    const operations = renderBoard(board);
+
+    act(() => {
+      updateKanbanQuery({ projectId: "project-1", taskId: null });
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    openDelete("a");
+    expect(screen.getByTestId("kanban-card-delete-dialog")).toHaveTextContent("Задача a");
+
+    act(() => {
+      updateKanbanQuery({ projectId: "project-2", taskId: null });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    await screen.findByTestId("kanban-card-b");
+    expect(operations.counts.get(TASKS_COMMAND_IDS.taskDelete)).toBeUndefined();
+  });
+
+  it("поздний ответ удаления проекта A не меняет диалог и pending проекта B", async () => {
+    const secondProject: Project = {
+      ...project,
+      id: "project-2",
+      title: "Проект два",
+    };
+    const board: FakeBoard = {
+      projects: [project, secondProject],
+      tasks: [
+        makeTask("a", { status: "todo" }),
+        makeTask("b", { projectId: "project-2", status: "todo" }),
+      ],
+    };
+    const gate = deferred<UiOperationResult>();
+    let deleteCount = 0;
+    const operations = renderBoard(board, {
+      [TASKS_COMMAND_IDS.taskDelete]: async (input) => {
+        deleteCount += 1;
+
+        if (deleteCount === 1) {
+          await gate.promise;
+
+          return ok(null);
+        }
+
+        const id = String(inputOf(input).id);
+
+        board.tasks = board.tasks.filter((task) => task.id !== id);
+
+        return ok(null);
+      },
+    });
+
+    act(() => {
+      updateKanbanQuery({ projectId: "project-1", taskId: null });
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-card-delete-confirm")).toBeDisabled();
+    });
+
+    act(() => {
+      updateKanbanQuery({ projectId: "project-2", taskId: null });
+    });
+
+    await screen.findByTestId("kanban-card-b");
+    openDelete("b");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-b")).toBeNull();
+    });
+
+    // Поздний ответ A не должен ни закрыть, ни сломать состояние B.
+    await act(async () => {
+      gate.resolve(ok(null));
+      await gate.promise;
+    });
+
+    expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    expect(screen.queryByTestId("kanban-card-delete-error")).toBeNull();
+    expect(deleteCalls(operations).map((call) => call.id)).toEqual(["a", "b"]);
+  });
+
+  it("после исчезновения соседа фокусирует открытый quick-add input", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo" }), makeTask("b", { status: "todo", position: 1 })],
+    };
+
+    renderBoard(board, {
+      [TASKS_COMMAND_IDS.taskDelete]: (input) => {
+        const id = String(inputOf(input).id);
+
+        board.tasks = board.tasks.filter((task) => task.id !== id && task.id !== "b");
+
+        return ok({ deleted: true, deletedTasks: [{ id }] });
+      },
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    fireEvent.click(screen.getByTestId("kanban-quick-add-todo"));
+    await screen.findByTestId("kanban-quick-add-todo-input");
+
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-quick-add-todo-input")).toHaveFocus();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("при конфликте с исчезнувшей карточкой не оставляет фокус в body", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo" })],
+    };
+
+    renderBoard(board, {
+      [TASKS_COMMAND_IDS.taskDelete]: () => {
+        board.tasks = [];
+
+        return fail("VERSION_CONFLICT");
+      },
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    screen.getByTestId("kanban-menu-a").focus();
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-quick-add-todo")).toHaveFocus();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("при конфликте и скрытой доске фокусирует видимую ошибку", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo" })],
+    };
+    let failColumns = false;
+
+    renderBoard(board, {
+      "kanbaner.tasks.column.list": (input) =>
+        failColumns
+          ? fail("INTERNAL", "column.list failed")
+          : ok({
+              items: [...boardColumns(board, String(inputOf(input).projectId))],
+              total: boardColumns(board, String(inputOf(input).projectId)).length,
+              nextOffset: null,
+            }),
+      [TASKS_COMMAND_IDS.taskDelete]: () => {
+        failColumns = true;
+        board.tasks = [];
+
+        return fail("VERSION_CONFLICT");
+      },
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    screen.getByTestId("kanban-menu-a").focus();
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-error")).toHaveFocus();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it("при partial reload failure убирает удалённые задачи и требует refresh выбора", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [
+        makeTask("a", { status: "todo" }),
+        makeTask("c", { status: "todo", position: 1, parentTaskId: "a" }),
+        makeTask("b", { status: "todo", position: 2 }),
+      ],
+    };
+    let failTodoList = false;
+    const operations = renderBoard(board, {
+      "kanbaner.tasks.task.list": (input) => {
+        const values = inputOf(input);
+
+        if (failTodoList && values.columnId === columnIdFor("project-1", "todo")) {
+          return fail("INTERNAL", "task.list failed");
+        }
+
+        return listTasks(board, input);
+      },
+      [TASKS_COMMAND_IDS.taskDelete]: () => {
+        failTodoList = true;
+        board.tasks = board.tasks.filter((task) => task.id !== "a" && task.id !== "c");
+
+        return ok({ deleted: true, deletedTasks: [{ id: "a" }, { id: "c" }] });
+      },
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    fireEvent.click(screen.getByTestId("kanban-bulk-check-a"));
+    fireEvent.click(screen.getByTestId("kanban-bulk-check-c"));
+    fireEvent.click(screen.getByTestId("kanban-bulk-check-b"));
+    expect(screen.getByTestId("kanban-bulk-count")).toHaveTextContent("Выбрано 3");
+
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-error")).toHaveTextContent("удалена, но доску не удалось");
+    });
+
+    // Partial reload оставил stale колонку, но удалённые локально исключены.
+    expect(screen.queryByTestId("kanban-card-a")).toBeNull();
+    expect(screen.queryByTestId("kanban-card-c")).toBeNull();
+    expect(screen.getByTestId("kanban-card-b")).toBeVisible();
+
+    // Оставшийся выбор требует успешного refresh перед массовыми действиями.
+    expect(screen.getByTestId("kanban-bulk-count")).toHaveTextContent("Выбрано 1");
+    expect(screen.getByTestId("kanban-bulk-refresh")).toBeVisible();
+    expect(screen.getByTestId("kanban-bulk-target")).toBeDisabled();
+    expect(screen.getByTestId("kanban-bulk-delete")).toBeDisabled();
+    expect(operations.counts.get(TASKS_COMMAND_IDS.taskDelete)).toBe(1);
+  });
+
+  it("при полном reload failure не показывает повторный delete и не делает silent retry", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { status: "todo" }), makeTask("b", { status: "todo", position: 1 })],
+    };
+    let failColumns = false;
+    const operations = renderBoard(board, {
+      "kanbaner.tasks.column.list": (input) =>
+        failColumns
+          ? fail("INTERNAL", "column.list failed")
+          : ok({
+              items: [...boardColumns(board, String(inputOf(input).projectId))],
+              total: boardColumns(board, String(inputOf(input).projectId)).length,
+              nextOffset: null,
+            }),
+      [TASKS_COMMAND_IDS.taskDelete]: () => {
+        failColumns = true;
+        board.tasks = board.tasks.filter((task) => task.id !== "a");
+
+        return ok({ deleted: true, deletedTasks: [{ id: "a" }] });
+      },
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    fireEvent.click(screen.getByTestId("kanban-bulk-check-b"));
+
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-error")).toHaveTextContent("удалена, но доску не удалось");
+    });
+
+    expect(screen.queryByTestId("kanban-card-a")).toBeNull();
+    expect(screen.getByTestId("kanban-bulk-count")).toHaveTextContent("Выбрано 1");
+    expect(screen.getByTestId("kanban-bulk-refresh")).toBeVisible();
+    expect(screen.getByTestId("kanban-bulk-target")).toBeDisabled();
+
+    const columnListCalls = operations.counts.get("kanbaner.tasks.column.list") ?? 0;
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Ошибка не «рассасывается» bump revision: новых перечитываний нет.
+    expect(operations.counts.get("kanbaner.tasks.column.list")).toBe(columnListCalls);
+  });
 });
 
 describe("TaskOverlay", () => {

@@ -25,6 +25,7 @@ const DATA_DIRECTORY = path.join(
 );
 const SERVER_START_TIMEOUT_MS = 120_000;
 const SERVER_STOP_TIMEOUT_MS = 20_000;
+const SERVER_KILL_TIMEOUT_MS = 5_000;
 
 let server: ChildProcess | undefined;
 let baseUrl = "";
@@ -75,6 +76,61 @@ async function waitForServer(child: ChildProcess, origin: string, logs: string[]
   );
 }
 
+function hasServerExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+/** Ждёт фактический exit, а не только отправку сигнала. */
+function waitForServerExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (hasServerExited(child)) {
+    return Promise.resolve(true);
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+
+    const finish = (exited: boolean): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      clearTimeout(timer);
+      child.off("exit", onExit);
+      resolve(exited);
+    };
+    const onExit = (): void => {
+      finish(true);
+    };
+
+    const timer = setTimeout(() => {
+      finish(false);
+    }, timeoutMs);
+
+    child.once("exit", onExit);
+  });
+}
+
+/**
+ * Останавливает дочерний сервер и возвращает true только если процесс
+ * действительно завершился. На Windows удалять SQLite-файлы до exit нельзя.
+ */
+async function stopServer(child: ChildProcess): Promise<boolean> {
+  if (hasServerExited(child)) {
+    return true;
+  }
+
+  child.kill("SIGTERM");
+
+  if (await waitForServerExit(child, SERVER_STOP_TIMEOUT_MS)) {
+    return true;
+  }
+
+  child.kill("SIGKILL");
+
+  return await waitForServerExit(child, SERVER_KILL_TIMEOUT_MS);
+}
+
 test.beforeAll(async () => {
   const port = await findFreePort();
   const logs: string[] = [];
@@ -109,23 +165,26 @@ test.afterAll(async () => {
 
   server = undefined;
 
-  if (child !== undefined && child.exitCode === null) {
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve();
-      }, SERVER_STOP_TIMEOUT_MS);
+  if (child !== undefined) {
+    const exited = await stopServer(child);
 
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-
-      child.kill("SIGTERM");
-    });
+    if (!exited) {
+      // Не бросаем: teardown не должен маскировать исходное падение теста.
+      // На Windows незавершённый процесс может удержать SQLite-файлы.
+      console.warn("E2E server не завершился после SIGKILL; очистка каталога может быть неполной");
+    }
   }
 
-  rmSync(DATA_DIRECTORY, { recursive: true, force: true });
+  try {
+    rmSync(DATA_DIRECTORY, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 200,
+    });
+  } catch (error) {
+    console.warn(`Не удалось удалить E2E data directory: ${String(error)}`);
+  }
 });
 
 test.describe("настройки полей карточки", () => {

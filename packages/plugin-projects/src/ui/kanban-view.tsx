@@ -18,6 +18,7 @@ import {
   type Task,
   type TaskColumn,
   type TaskCreateInput,
+  type TaskDeleteOutput,
   type TaskListInput,
   type TaskListOutput,
   type TaskMoveManyOutput,
@@ -56,6 +57,7 @@ import {
   restoreColumnOrder,
   syncColumns,
   visibleMoveIntent,
+  type KanbanColumnData,
   type KanbanColumns,
   type MoveIntent,
   type Placement,
@@ -151,44 +153,108 @@ function captureCardDeleteFocus(taskId: string): CardDeleteFocusInfo {
   };
 }
 
+/** Цель пригодна для программного фокуса: в документе и не отключена. */
+function isFocusableTarget(element: HTMLElement | null): element is HTMLElement {
+  return (
+    element !== null &&
+    element.isConnected &&
+    !element.hasAttribute("disabled") &&
+    element.getAttribute("aria-disabled") !== "true" &&
+    element.getAttribute("aria-hidden") !== "true" &&
+    !element.hidden &&
+    element.closest("[hidden]") === null &&
+    element.closest("[inert]") === null
+  );
+}
+
+/** Пробует сфокусировать цель; false означает переход к следующему fallback. */
+function focusTarget(element: HTMLElement | null): boolean {
+  if (!isFocusableTarget(element)) {
+    return false;
+  }
+
+  element.focus();
+
+  return document.activeElement === element;
+}
+
 /**
  * Возвращает фокус после удаления: на саму карточку, если серверная перечитка
- * не успела её убрать, затем на соседа, колонку или кнопку добавления.
+ * не успела её убрать, затем на соседа, точный quick-add/composer, колонку,
+ * заголовок или видимое уведомление. Каждый шаг проверяет фактический фокус,
+ * поэтому исчезнувшая или скрытая цель не обрывает цепочку.
  */
 function focusAfterCardDelete(info: CardDeleteFocusInfo): void {
   const currentCard = findCardElement(info.taskId);
 
-  if (currentCard !== null) {
-    currentCard.querySelector<HTMLElement>('[data-testid^="kanban-menu-"]')?.focus();
-
+  if (
+    focusTarget(currentCard?.querySelector<HTMLElement>('[data-testid^="kanban-menu-"]') ?? null)
+  ) {
     return;
   }
 
   if (info.neighborTaskId !== null) {
     const neighbor = findCardElement(info.neighborTaskId);
 
-    neighbor?.querySelector<HTMLElement>('[data-testid^="kanban-open-"]')?.focus();
-
-    return;
+    if (
+      focusTarget(neighbor?.querySelector<HTMLElement>('[data-testid^="kanban-open-"]') ?? null)
+    ) {
+      return;
+    }
   }
 
   const column = info.columnId === null ? null : findColumnElement(info.columnId);
 
   if (column !== null) {
-    const add = column.querySelector<HTMLElement>('[data-testid^="kanban-quick-add-"]');
+    const input = column.querySelector<HTMLInputElement>(
+      '[data-testid^="kanban-quick-add-"][data-testid$="-input"]',
+    );
 
-    if (add !== null) {
-      add.focus();
-
+    if (focusTarget(input)) {
       return;
     }
 
-    column.querySelector<HTMLElement>('[data-testid^="kanban-column-menu-"]')?.focus();
+    const slug = column.dataset.columnSlug ?? "";
+    const opener =
+      slug.length === 0
+        ? null
+        : column.querySelector<HTMLElement>(`button[data-testid="kanban-quick-add-${slug}"]`);
 
+    if (focusTarget(opener)) {
+      return;
+    }
+
+    if (focusTarget(column.querySelector<HTMLElement>('[data-testid^="kanban-column-title-"]'))) {
+      return;
+    }
+
+    if (focusTarget(column)) {
+      return;
+    }
+  }
+
+  if (focusTarget(document.querySelector<HTMLElement>('[data-testid="kanban-error"]'))) {
     return;
   }
 
-  document.querySelector<HTMLElement>('[data-testid="kanban-create-task"]')?.focus();
+  if (focusTarget(document.querySelector<HTMLElement>('[data-testid="kanban-column-notice"]'))) {
+    return;
+  }
+
+  focusTarget(document.querySelector<HTMLElement>('[data-testid="kanban-create-task"]'));
+}
+
+/** Удалённые IDs из ответа `task.delete`, включая каскад подзадач. */
+function deletedTaskIds(data: TaskDeleteOutput | null, fallbackId: string): Set<string> {
+  const ids = new Set<string>([fallbackId]);
+
+  if (typeof data === "object" && data !== null && "deletedTasks" in data) {
+    for (const descriptor of data.deletedTasks) {
+      ids.add(descriptor.id);
+    }
+  }
+
+  return ids;
 }
 
 const COLUMN_VERSION_CONFLICT_MESSAGE =
@@ -556,7 +622,11 @@ export function KanbanView({
   const bulkNeedsRefreshRef = useRef(false);
   const bulkFilterTagRef = useRef(filterKeyFor("", query.tag, query.q));
   const cardDeleteGuardRef = useRef(false);
+  /** Монотонный токен: поздний finally старого проекта не снимает новый pending. */
+  const cardDeleteRequestRef = useRef(0);
   const cardDeleteFocusRef = useRef<CardDeleteFocusInfo | null>(null);
+  /** Постоянная ошибка «удалено, но доска не обновлена» снимается только reload. */
+  const cardDeleteRefreshFailedRef = useRef(false);
 
   effectiveProjectIdRef.current = effectiveProjectId;
 
@@ -1090,6 +1160,13 @@ export function KanbanView({
         setBulkDeleteError(null);
       }
 
+      // Ошибка «удалено, но доска не обновлена» снимается только фактической
+      // успешной перечиткой, а не bump revision и не сменой UI-состояния.
+      if (cardDeleteRefreshFailedRef.current && refreshComplete) {
+        cardDeleteRefreshFailedRef.current = false;
+        setError(null);
+      }
+
       return refreshComplete ? "applied" : "failed";
     };
 
@@ -1218,6 +1295,13 @@ export function KanbanView({
     setDeleteCount(null);
     setDeleteCountError(null);
     deleteCountRequestRef.current += 1;
+    cardDeleteRequestRef.current += 1;
+    cardDeleteGuardRef.current = false;
+    cardDeleteFocusRef.current = null;
+    cardDeleteRefreshFailedRef.current = false;
+    setCardDeleteTarget(null);
+    setCardDeleteError(null);
+    setCardDeleteSubmitting(false);
     setColumnNotice(null);
     setFormMode(null);
     setFormError(null);
@@ -1243,6 +1327,10 @@ export function KanbanView({
       bulkRequestRef.current += 1;
       bulkNeedsRefreshRef.current = false;
       bulkSelectionRef.current = new Map();
+      cardDeleteRequestRef.current += 1;
+      cardDeleteGuardRef.current = false;
+      cardDeleteFocusRef.current = null;
+      cardDeleteRefreshFailedRef.current = false;
     },
     [],
   );
@@ -1683,14 +1771,18 @@ export function KanbanView({
     setBulkDeleteError(null);
   };
 
-  const removeCardFromBulkSelection = (taskId: string): void => {
-    if (!bulkSelectionRef.current.has(taskId)) {
+  const removeCardsFromBulkSelection = (taskIds: ReadonlySet<string>): void => {
+    const current = bulkSelectionRef.current;
+    const next = new Map(current);
+
+    for (const taskId of taskIds) {
+      next.delete(taskId);
+    }
+
+    if (next.size === current.size) {
       return;
     }
 
-    const next = new Map(bulkSelectionRef.current);
-
-    next.delete(taskId);
     bulkSelectionRef.current = next;
     setBulkSelection(next);
 
@@ -1701,6 +1793,46 @@ export function KanbanView({
       setBulkDeleteOpen(false);
       setBulkDeleteError(null);
     }
+  };
+
+  /**
+   * Локально убирает подтверждённо удалённые задачи из уже отрисованных
+   * колонок, если серверная перечитка не удалась. Иначе stale-карточка снова
+   * предложила бы удалить уже удалённый ID.
+   */
+  const removeTasksFromColumns = (taskIds: ReadonlySet<string>): void => {
+    if (taskIds.size === 0) {
+      return;
+    }
+
+    setColumns((current) => {
+      let changed = false;
+      const byId: Record<string, KanbanColumnData> = {};
+
+      // Идём по фактическим данным колонок, а не только по order: stale-копия
+      // может остаться в byId даже при временно рассинхронизированном порядке.
+      for (const [columnId, data] of Object.entries(current.byId)) {
+        const items = data.items.filter((task) => !taskIds.has(task.id));
+
+        if (items.length === data.items.length) {
+          byId[columnId] = data;
+
+          continue;
+        }
+
+        const removed = data.items.length - items.length;
+
+        changed = true;
+        byId[columnId] = {
+          ...data,
+          items,
+          total: Math.max(0, data.total - removed),
+          nextOffset: data.nextOffset === null ? null : Math.max(0, data.nextOffset - removed),
+        };
+      }
+
+      return changed ? { order: current.order, byId } : current;
+    });
   };
 
   const openCardDelete = (task: Task): void => {
@@ -1741,6 +1873,9 @@ export function KanbanView({
     }
 
     cardDeleteGuardRef.current = true;
+    const request = cardDeleteRequestRef.current + 1;
+
+    cardDeleteRequestRef.current = request;
     setCardDeleteSubmitting(true);
     setCardDeleteError(null);
     setColumnNotice(null);
@@ -1748,7 +1883,7 @@ export function KanbanView({
     const focusInfo = captureCardDeleteFocus(task.id);
 
     try {
-      await invokeJson(invoke, TASKS_COMMAND_IDS.taskDelete, {
+      const data = await invokeJson<TaskDeleteOutput>(invoke, TASKS_COMMAND_IDS.taskDelete, {
         id: task.id,
         expectedVersion: task.version,
         confirm: true,
@@ -1758,10 +1893,15 @@ export function KanbanView({
         return;
       }
 
-      removeCardFromBulkSelection(task.id);
-      visibilityRef.current.delete(task.id);
+      const deletedIds = deletedTaskIds(data, task.id);
 
-      await reloadBoard();
+      removeCardsFromBulkSelection(deletedIds);
+
+      for (const deletedId of deletedIds) {
+        visibilityRef.current.delete(deletedId);
+      }
+
+      const refreshed = await reloadBoard();
 
       if (!isOperationCurrent(context)) {
         return;
@@ -1769,8 +1909,26 @@ export function KanbanView({
 
       cardDeleteFocusRef.current = focusInfo;
       setCardDeleteTarget(null);
-      setColumnNotice(`Задача «${task.title}» удалена`);
-      bumpKanbanRevision();
+
+      if (refreshed === "applied") {
+        setColumnNotice(`Задача «${task.title}» удалена`);
+        bumpKanbanRevision();
+      } else {
+        // Команда прошла, но прочитать доску не удалось: stale-копии уже
+        // удалённых задач убираются локально, а массовые действия требуют
+        // успешного refresh. Ошибка не маскируется и не снимается bump-ом.
+        removeTasksFromColumns(deletedIds);
+
+        if (bulkSelectionRef.current.size > 0) {
+          bulkNeedsRefreshRef.current = true;
+          setBulkNeedsRefresh(true);
+        }
+
+        cardDeleteRefreshFailedRef.current = true;
+        setError(
+          `Задача «${task.title}» удалена, но доску не удалось обновить. Перечитайте доску перед следующими действиями.`,
+        );
+      }
     } catch (commandError) {
       if (!isOperationCurrent(context)) {
         return;
@@ -1784,20 +1942,30 @@ export function KanbanView({
         }
 
         // Задача осталась: безопаснее закрыть диалог и показать актуальную
-        // доску, чем повторять команду со старой версией.
-        cardDeleteFocusRef.current = null;
+        // доску, чем повторять команду со старой версией. Сохранённый
+        // focusInfo нужен, потому что opener мог исчезнуть после перечитки.
+        cardDeleteFocusRef.current = focusInfo;
         setCardDeleteTarget(null);
-        setColumnNotice(
-          refreshed === "failed"
-            ? "Задача уже изменена в другом месте, но обновить доску не удалось. Перечитайте доску и повторите удаление."
-            : "Задача уже изменена в другом месте. Доска перечитана — откройте меню и повторите удаление.",
-        );
+
+        if (refreshed === "failed") {
+          cardDeleteRefreshFailedRef.current = true;
+          setColumnNotice(null);
+          setError(
+            "Задача уже изменена в другом месте, но обновить доску не удалось. Перечитайте доску и повторите удаление.",
+          );
+        } else {
+          setColumnNotice(
+            "Задача уже изменена в другом месте. Доска перечитана — откройте меню и повторите удаление.",
+          );
+        }
       } else {
         setCardDeleteError(errorMessage(commandError));
       }
     } finally {
-      cardDeleteGuardRef.current = false;
-      setCardDeleteSubmitting(false);
+      if (cardDeleteRequestRef.current === request) {
+        cardDeleteGuardRef.current = false;
+        setCardDeleteSubmitting(false);
+      }
     }
   };
 
@@ -3304,6 +3472,7 @@ export function KanbanView({
         <p
           data-testid="kanban-column-notice"
           role="status"
+          tabIndex={-1}
           className="m-0 rounded-lg border border-border bg-background/70 px-2.5 py-2 text-xs text-muted-foreground"
         >
           {columnNotice}
@@ -3314,6 +3483,7 @@ export function KanbanView({
         <div
           role="alert"
           data-testid="kanban-error"
+          tabIndex={-1}
           className="rounded-lg border border-destructive bg-destructive/5 px-2.5 py-2 text-sm text-destructive"
         >
           {error}
