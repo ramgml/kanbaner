@@ -5558,6 +5558,131 @@ describe("OpenCode reload recovery", () => {
     expect(screen.getByTestId("opencode-turn-status")).not.toHaveTextContent("не подтверждён");
   });
 
+  it("ранний beforeunload сохраняет active record при non-abort отказе fetch", async () => {
+    // Окно навигации длиннее теста: проверяем именно состояние до выгрузки.
+    opencodeRecoveryTimings.pageUnloadResetMs = 1_000;
+    let rejectPrompt: ((reason?: unknown) => void) | null = null;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return success(catalog);
+      if (url === "/api/opencode/session" && init?.method === "POST") return success(session());
+      if (url === "/api/opencode/session/ses-1") return success(session());
+      if (url.endsWith("/prompt")) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectPrompt = reject;
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    const { unmount } = render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(message, { target: { value: "Долгий запрос" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await screen.findByRole("button", { name: "Остановить OpenCode" });
+    const stored = readActiveTurn();
+    expect(stored).not.toBeNull();
+
+    // Production-порядок Chromium: beforeunload → fetch reject
+    // TypeError «Failed to fetch» (наш controller ещё не aborted) → pagehide.
+    window.dispatchEvent(new Event("beforeunload"));
+    await act(async () => {
+      rejectPrompt?.(new TypeError("Failed to fetch"));
+      await Promise.resolve();
+    });
+
+    expect(readActiveTurn()).toEqual(stored);
+    expect(screen.getByTestId("opencode-turn-status")).not.toHaveTextContent("Остановлено");
+    expect(screen.getByTestId("opencode-turn-status")).not.toHaveTextContent(
+      "Результат не подтверждён",
+    );
+
+    // Последующий pagehide/unmount не делает late write и не чистит запись.
+    window.dispatchEvent(new Event("pagehide"));
+    unmount();
+    expect(readActiveTurn()).toEqual(stored);
+  });
+
+  it("отменённая навигация не глотает отказ, пришедший внутри окна", async () => {
+    let rejectPrompt: ((reason?: unknown) => void) | null = null;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return success(catalog);
+      if (url === "/api/opencode/session" && init?.method === "POST") return success(session());
+      if (url === "/api/opencode/session/ses-1") return success(session());
+      if (url.endsWith("/prompt")) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectPrompt = reject;
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(message, { target: { value: "Долгий запрос" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await screen.findByRole("button", { name: "Остановить OpenCode" });
+
+    window.dispatchEvent(new Event("beforeunload"));
+    await act(async () => {
+      rejectPrompt?.(new TypeError("Failed to fetch"));
+      await Promise.resolve();
+    });
+    // Пока окно навигации активно, terminal не объявляется.
+    expect(readActiveTurn()).not.toBeNull();
+    expect(screen.getByTestId("opencode-turn-status")).not.toHaveTextContent(
+      "Результат не подтверждён",
+    );
+
+    // Навигация отменена: bounded recheck возвращает обычную обработку отказа.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Результат не подтверждён"));
+    expect(readActiveTurn()).toBeNull();
+  });
+
+  it("cancelled beforeunload после bounded reset не глотает реальную ошибку", async () => {
+    let rejectPrompt: ((reason?: unknown) => void) | null = null;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return success(catalog);
+      if (url === "/api/opencode/session" && init?.method === "POST") return success(session());
+      if (url === "/api/opencode/session/ses-1") return success(session());
+      if (url.endsWith("/prompt")) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectPrompt = reject;
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(message, { target: { value: "Долгий запрос" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await screen.findByRole("button", { name: "Остановить OpenCode" });
+
+    // Навигация отменена: beforeunload прошёл, но загрузки не было.
+    window.dispatchEvent(new Event("beforeunload"));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    await act(async () => {
+      rejectPrompt?.(new TypeError("Failed to fetch"));
+      await Promise.resolve();
+    });
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Результат не подтверждён"));
+    expect(readActiveTurn()).toBeNull();
+  });
+
   it("terminal до ответа cancel не перезаписывается поздним accepted", async () => {
     seedActiveTurn();
     let statusCalls = 0;

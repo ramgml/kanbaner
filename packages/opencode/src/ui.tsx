@@ -798,9 +798,9 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
   const cancelSeqRef = useRef(0);
   /**
    * Навигация/reload/bfcache обрывает fetch так же, как Stop. Отличаем её по
-   * pagehide: terminal и очистка active record в этот момент запрещены.
-   * Флаг ограничен по времени, чтобы отменённая навигация не оставила
-   * бессрочную защёлку.
+   * beforeunload/pagehide: terminal и очистка active record в этот момент
+   * запрещены. Флаг ограничен по времени, чтобы отменённая навигация не
+   * оставила бессрочную защёлку.
    */
   const pageUnloadingRef = useRef(false);
   const pageUnloadTimerRef = useRef<number | null>(null);
@@ -1251,9 +1251,12 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
       pageUnloadTimerRef.current = null;
     };
     /**
-     * pagehide — фактическое начало выгрузки/bfcache. beforeunload не
-     * используется: он срабатывает и для отменённой навигации, оставляя
-     * защёлку навсегда. Даже pagehide ограничен по времени.
+     * Маркер навигации. `beforeunload` — самый ранний сигнал: Chromium
+     * abort-ит in-flight prompt fetch уже после него, поэтому именно этот
+     * обработчик успевает защитить active record. `pagehide` подтверждает
+     * фактическую выгрузку/bfcache и остаётся вторым маркером. Оба используют
+     * один bounded reset, поэтому отменённая навигация возвращает обычную
+     * обработку ошибок и не оставляет бессрочной защёлки.
      */
     const markUnloading = (): void => {
       pageUnloadingRef.current = true;
@@ -1293,9 +1296,11 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
       const generation = beginOperation();
       restoreActiveTurn(currentSession.id, generation);
     };
+    window.addEventListener("beforeunload", markUnloading);
     window.addEventListener("pagehide", markUnloading);
     window.addEventListener("pageshow", restoreAfterNavigation);
     return () => {
+      window.removeEventListener("beforeunload", markUnloading);
       window.removeEventListener("pagehide", markUnloading);
       window.removeEventListener("pageshow", restoreAfterNavigation);
       clearUnloadTimer();
@@ -2002,12 +2007,9 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
       const stopIntent = wasAborted && !runtime.settled ? runtime.stopIntent : null;
       if (reader !== null) await reader.cancel().catch(() => undefined);
       if (!wasAborted) controller.abort();
-      // pagehide надёжнее signal.aborted: Safari/Chrome могут отклонить fetch
-      // при навигации без AbortError и без флага abort. Флаг ограничен по
-      // времени, поэтому отменённая навигация не блокирует обработку ошибок.
-      if (pageUnloadingRef.current) return;
       if (wasAborted && stopIntent === null) return;
-      if (currentGeneration()) {
+      const applyFailure = (): void => {
+        if (!currentGeneration() || runtime.settled) return;
         if (stopIntent === "accepted" || stopIntent === "local") {
           finishTools("cancelled");
           settle("cancelled", {
@@ -2054,7 +2056,22 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
             statusNote: null,
           });
         }
+      };
+      // Маркер навигации надёжнее signal.aborted: Chromium при reload
+      // отклоняет fetch как TypeError «Failed to fetch» без AbortError и без
+      // abort нашего controller. beforeunload успевает выставить маркер до
+      // этого отказа; pagehide — второй сигнал.
+      if (pageUnloadingRef.current) {
+        // Выгрузка может быть отменена: после bounded reset возвращаем
+        // обычную обработку отказа, если документ остался жив. На реальном
+        // reload таймер не успевает сработать, и active record переживает abort.
+        window.setTimeout(() => {
+          if (pageUnloadingRef.current || !mountedRef.current) return;
+          applyFailure();
+        }, opencodeRecoveryTimings.pageUnloadResetMs);
+        return;
       }
+      applyFailure();
     } finally {
       if (reader !== null) {
         try {

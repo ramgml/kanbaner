@@ -2329,6 +2329,10 @@ test("reload во время running: recovery завершает canonical done
   await expect(page.getByTestId("opencode-turn-status")).toContainText("Выполняется");
   await expect(page.getByRole("button", { name: "Остановить OpenCode" })).toBeVisible();
   await expect(message).toBeDisabled();
+  // Регрессия KAN-074: ранний abort prompt не должен удалить active record.
+  expect(
+    await page.evaluate(() => sessionStorage.getItem("kanbaner.opencode.activeTurn.v1")),
+  ).not.toBeNull();
   expect(mock.promptBodies).toHaveLength(1);
   expect(mock.createdSessions).toBe(sessionsBeforeReload);
   expect(mock.cancelBodies).toHaveLength(0);
@@ -2408,6 +2412,10 @@ test("Stop после reload отправляет один cancel с original tu
   await page.reload();
   const stop = page.getByRole("button", { name: "Остановить OpenCode" });
   await expect(stop).toBeVisible();
+  // Регрессия KAN-074: Stop после reload возможен только при живом active record.
+  expect(
+    await page.evaluate(() => sessionStorage.getItem("kanbaner.opencode.activeTurn.v1")),
+  ).not.toBeNull();
   await stop.click();
 
   await expect(page.getByTestId("opencode-turn-status")).toContainText("Остановлено");
