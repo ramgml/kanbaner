@@ -195,6 +195,8 @@ beforeEach(() => {
   opencodeRecoveryTimings.backoffMs = [5];
   opencodeRecoveryTimings.requestTimeoutMs = 500;
   opencodeRecoveryTimings.missingGraceMs = 50;
+  opencodeRecoveryTimings.pageUnloadResetMs = 20;
+  opencodeRecoveryTimings.cancelTimeoutMs = 500;
   fetchMock = vi.fn<Fetch>();
   vi.stubGlobal("fetch", fetchMock);
 
@@ -226,6 +228,8 @@ afterEach(() => {
   opencodeRecoveryTimings.backoffMs = [1_000, 2_000, 3_000, 5_000];
   opencodeRecoveryTimings.requestTimeoutMs = 5_000;
   opencodeRecoveryTimings.missingGraceMs = 10_000;
+  opencodeRecoveryTimings.pageUnloadResetMs = 1_000;
+  opencodeRecoveryTimings.cancelTimeoutMs = 5_000;
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: undefined,
@@ -5273,7 +5277,7 @@ describe("OpenCode reload recovery", () => {
       }
       if (url.endsWith("/cancel")) {
         cancelBodies.push(JSON.parse(String(init?.body)));
-        return Promise.resolve(success({ accepted: true, turnID: TURN_ID }));
+        return Promise.resolve(success({ accepted: true, turnID: posted.body?.turnID as string }));
       }
       throw new Error(`Unexpected fetch ${url}`);
     });
@@ -5552,5 +5556,307 @@ describe("OpenCode reload recovery", () => {
     expect(readActiveTurn()).not.toBeNull();
     expect(screen.getByTestId("opencode-turn-status")).not.toHaveTextContent("Остановлено");
     expect(screen.getByTestId("opencode-turn-status")).not.toHaveTextContent("не подтверждён");
+  });
+
+  it("terminal до ответа cancel не перезаписывается поздним accepted", async () => {
+    seedActiveTurn();
+    let statusCalls = 0;
+    let releaseCancel: (() => void) | null = null;
+    mockRecovered({
+      status: () => {
+        statusCalls += 1;
+        return success(
+          statusCalls === 1
+            ? {
+                session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+                outcome: "pending",
+              }
+            : {
+                session: recoveredSession([
+                  { id: "user:1", role: "user", text: "Вопрос" },
+                  { id: "assistant:1", role: "assistant", text: "Поздний ответ" },
+                ]),
+                outcome: "done",
+              },
+        );
+      },
+      cancel: () =>
+        new Promise<Response>((resolve) => {
+          releaseCancel = () => resolve(success({ accepted: true, turnID: TURN_ID }));
+        }),
+    });
+    render(<OpenCodePanel />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить OpenCode" }));
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Готово"));
+
+    await act(async () => {
+      releaseCancel?.();
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Сообщение OpenCode" })).toBeEnabled(),
+    );
+    expect(status).toHaveTextContent("Готово");
+    expect(status).not.toHaveTextContent("Остановлено");
+    expect(readActiveTurn()).toBeNull();
+  });
+
+  it("пока cancel не завершён, новый prompt заблокирован busy", async () => {
+    seedActiveTurn();
+    let releaseCancel: (() => void) | null = null;
+    mockRecovered({
+      status: () =>
+        success({
+          session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+          outcome: "pending",
+        }),
+      cancel: () =>
+        new Promise<Response>((resolve) => {
+          releaseCancel = () => resolve(success({ accepted: true, turnID: TURN_ID }));
+        }),
+    });
+    render(<OpenCodePanel />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить OpenCode" }));
+    const message = screen.getByRole("textbox", { name: "Сообщение OpenCode" });
+    // cancelling входит в busy: конфликтующий prompt не стартует до исхода cancel.
+    expect(message).toBeDisabled();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/prompt"))).toBe(false);
+
+    await act(async () => {
+      releaseCancel?.();
+      await Promise.resolve();
+    });
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Остановлено"));
+    expect(message).toBeEnabled();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/prompt"))).toBe(false);
+  });
+
+  it("failed cancel после terminal done не показывает unconfirmed", async () => {
+    seedActiveTurn();
+    let statusCalls = 0;
+    let releaseCancel: (() => void) | null = null;
+    mockRecovered({
+      status: () => {
+        statusCalls += 1;
+        return success(
+          statusCalls === 1
+            ? {
+                session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+                outcome: "pending",
+              }
+            : {
+                session: recoveredSession([
+                  { id: "user:1", role: "user", text: "Вопрос" },
+                  { id: "assistant:1", role: "assistant", text: "Готовый ответ" },
+                ]),
+                outcome: "done",
+              },
+        );
+      },
+      cancel: () =>
+        new Promise<Response>((resolve) => {
+          // accepted:false приходит уже после terminal: late failure не должен
+          // переводить подтверждённый done в unconfirmed.
+          releaseCancel = () => resolve(success({ accepted: false, turnID: TURN_ID }));
+        }),
+    });
+    render(<OpenCodePanel />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить OpenCode" }));
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Готово"));
+
+    await act(async () => {
+      releaseCancel?.();
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Сообщение OpenCode" })).toBeEnabled(),
+    );
+    expect(status).toHaveTextContent("Готово");
+    expect(status).not.toHaveTextContent("не подтверждён");
+    expect(readActiveTurn()).toBeNull();
+  });
+
+  it("unmount во время cancel сохраняет active record и не применяет поздний ответ", async () => {
+    seedActiveTurn();
+    let releaseCancel: (() => void) | null = null;
+    let cancelCalls = 0;
+    mockRecovered({
+      status: () =>
+        success({
+          session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+          outcome: "pending",
+        }),
+      cancel: () => {
+        cancelCalls += 1;
+        return new Promise<Response>((resolve) => {
+          releaseCancel = () => resolve(success({ accepted: true, turnID: TURN_ID }));
+        });
+      },
+    });
+    const { unmount } = render(<OpenCodePanel />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить OpenCode" }));
+    expect(cancelCalls).toBe(1);
+    unmount();
+
+    await act(async () => {
+      releaseCancel?.();
+      await Promise.resolve();
+    });
+    // Поздний cancel не должен очистить запись: terminal не подтверждён.
+    expect(readActiveTurn()).not.toBeNull();
+
+    render(<OpenCodePanel />);
+    expect(await screen.findByRole("button", { name: "Остановить OpenCode" })).toBeVisible();
+    expect(readActiveTurn()).not.toBeNull();
+    expect(screen.getByRole("textbox", { name: "Сообщение OpenCode" })).toBeDisabled();
+  });
+
+  it("pagehide → abort → pageshow восстанавливает Stop и polling без prompt POST", async () => {
+    let rejectPrompt: ((reason?: unknown) => void) | null = null;
+    let promptCalls = 0;
+    let statusCalls = 0;
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return Promise.resolve(success(catalog));
+      if (url === "/api/opencode/session" && init?.method === "POST") {
+        return Promise.resolve(success(session()));
+      }
+      if (url === "/api/opencode/session/ses-1" && init?.method === undefined) {
+        return Promise.resolve(success(session()));
+      }
+      if (url.startsWith("/api/opencode/session/ses-1?turnID=") && init?.method === undefined) {
+        statusCalls += 1;
+        return Promise.resolve(
+          success({
+            session: recoveredSession([{ id: "user:1", role: "user", text: "Долгий вопрос" }]),
+            outcome: "pending",
+          }),
+        );
+      }
+      if (url.endsWith("/prompt")) {
+        promptCalls += 1;
+        return new Promise<Response>((_resolve, reject) => {
+          rejectPrompt = reject;
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(message, { target: { value: "Долгий вопрос" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await screen.findByRole("button", { name: "Остановить OpenCode" });
+    expect(readActiveTurn()).not.toBeNull();
+
+    window.dispatchEvent(new Event("pagehide"));
+    await act(async () => {
+      rejectPrompt?.(abortError());
+      await Promise.resolve();
+    });
+    expect(readActiveTurn()).not.toBeNull();
+
+    window.dispatchEvent(new Event("pageshow"));
+    await waitFor(() => expect(statusCalls).toBeGreaterThanOrEqual(1));
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Выполняется"));
+    expect(screen.getByRole("button", { name: "Остановить OpenCode" })).toBeVisible();
+    expect(screen.getByRole("textbox", { name: "Сообщение OpenCode" })).toBeDisabled();
+    expect(promptCalls).toBe(1);
+    expect(readActiveTurn()).not.toBeNull();
+  });
+
+  it("после bounded reset отменённой навигации реальная ошибка идёт как unconfirmed", async () => {
+    let rejectPrompt: ((reason?: unknown) => void) | null = null;
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/opencode/catalog") return success(catalog);
+      if (url === "/api/opencode/session" && init?.method === "POST") return success(session());
+      if (url === "/api/opencode/session/ses-1") return success(session());
+      if (url.endsWith("/prompt")) {
+        return new Promise<Response>((_resolve, reject) => {
+          rejectPrompt = reject;
+        });
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    });
+    render(<OpenCodePanel />);
+
+    const message = await screen.findByRole("textbox", { name: "Сообщение OpenCode" });
+    await waitFor(() => expect(message).toBeEnabled());
+    fireEvent.change(message, { target: { value: "Долгий вопрос" } });
+    fireEvent.click(screen.getByRole("button", { name: "Отправить" }));
+    await screen.findByRole("button", { name: "Остановить OpenCode" });
+
+    // Навигация отменена: pagehide прошёл, но страница не выгрузилась.
+    window.dispatchEvent(new Event("pagehide"));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    await act(async () => {
+      rejectPrompt?.(new Error("network down"));
+      await Promise.resolve();
+    });
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Результат не подтверждён"));
+    expect(readActiveTurn()).toBeNull();
+  });
+
+  it.each([
+    ["accepted:false", () => success({ accepted: false, turnID: TURN_ID })],
+    ["чужой turnID", () => success({ accepted: true, turnID: "msg_other" })],
+    ["malformed 200", () => new Response("not-json", { status: 200 })],
+  ] as const)("recovered cancel с %s остаётся unconfirmed", async (_label, cancelResponse) => {
+    seedActiveTurn();
+    mockRecovered({
+      status: () =>
+        success({
+          session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+          outcome: "pending",
+        }),
+      cancel: () => cancelResponse(),
+    });
+    render(<OpenCodePanel />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить OpenCode" }));
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Не удалось остановить OpenCode"));
+    expect(status).toHaveTextContent("Результат не подтверждён");
+    expect(status).not.toHaveTextContent("Остановлено");
+    expect(screen.getByRole("button", { name: "Проверить статус" })).toBeInTheDocument();
+    expect(readActiveTurn()).not.toBeNull();
+  });
+
+  it("зависший cancel ограничен timeout и даёт unconfirmed", async () => {
+    opencodeRecoveryTimings.cancelTimeoutMs = 10;
+    seedActiveTurn();
+    mockRecovered({
+      status: () =>
+        success({
+          session: recoveredSession([{ id: "user:1", role: "user", text: "Вопрос" }]),
+          outcome: "pending",
+        }),
+      cancel: (init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(abortError()), { once: true });
+        }),
+    });
+    render(<OpenCodePanel />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Остановить OpenCode" }));
+    const status = await screen.findByTestId("opencode-turn-status");
+    await waitFor(() => expect(status).toHaveTextContent("Не удалось остановить OpenCode"));
+    expect(status).toHaveTextContent("Результат не подтверждён");
+    expect(screen.getByRole("button", { name: "Проверить статус" })).toBeInTheDocument();
+    expect(readActiveTurn()).not.toBeNull();
   });
 });

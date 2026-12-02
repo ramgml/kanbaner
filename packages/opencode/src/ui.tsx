@@ -547,10 +547,14 @@ export const opencodeRecoveryTimings: {
   backoffMs: readonly number[];
   requestTimeoutMs: number;
   missingGraceMs: number;
+  cancelTimeoutMs: number;
+  pageUnloadResetMs: number;
 } = {
   backoffMs: [1_000, 2_000, 3_000, 5_000],
   requestTimeoutMs: 5_000,
   missingGraceMs: 10_000,
+  cancelTimeoutMs: 5_000,
+  pageUnloadResetMs: 1_000,
 };
 
 interface RecoveryState {
@@ -563,6 +567,25 @@ interface RecoveryState {
   controller: AbortController | null;
   attempt: number;
   stopped: boolean;
+  /** Single-flight Stop для этого восстановленного хода. */
+  cancelInFlight: boolean;
+}
+
+/**
+ * Runtime одного live prompt. StopIntent принадлежит именно этому ходу и
+ * читается его catch, а не глобальными refs, поэтому late cancel старого хода
+ * не влияет на новый. Identity сверяется после каждого await в Stop.
+ */
+interface PromptRuntime {
+  readonly generation: number;
+  readonly sessionID: string;
+  readonly turnID: string;
+  readonly controller: AbortController;
+  sent: boolean;
+  stopIntent: "accepted" | "failed" | "local" | null;
+  cancelInFlight: boolean;
+  /** Terminal уже применён: late cancel не должен перезаписывать исход. */
+  settled: boolean;
 }
 
 interface PromptAttempt {
@@ -769,21 +792,21 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
   const switchAbortRef = useRef<AbortController | null>(null);
   const renameAbortRef = useRef<AbortController | null>(null);
   const createAbortRef = useRef<AbortController | null>(null);
-  /** Prompt POST уже отправлен: только тогда Stop имеет смысл отменять на сервере. */
-  const promptSentRef = useRef(false);
-  /** Single-flight Stop: повторный клик не создаёт параллельный cancel. */
-  const cancelInFlightRef = useRef(false);
-  /** Failed cancel не должен превращаться в подтверждённый cancelled. */
-  const cancelFailedRef = useRef(false);
-  /** Сервер подтвердил cancel: abort reader означает именно пользовательскую отмену. */
-  const cancelAcceptedRef = useRef(false);
-  /** Stop до prompt POST: локальная отмена без серверного turn. */
-  const localStopRef = useRef(false);
+  /** Runtime текущего live prompt: StopIntent и controllers принадлежат ему. */
+  const promptRuntimeRef = useRef<PromptRuntime | null>(null);
+  /** Монотонный token cancel-операций: late finally не сбрасывает чужой spinner. */
+  const cancelSeqRef = useRef(0);
   /**
-   * Навигация/reload обрывает fetch так же, как Stop. Отличаем её по pagehide:
-   * terminal и очистка active record в этот момент запрещены.
+   * Навигация/reload/bfcache обрывает fetch так же, как Stop. Отличаем её по
+   * pagehide: terminal и очистка active record в этот момент запрещены.
+   * Флаг ограничен по времени, чтобы отменённая навигация не оставила
+   * бессрочную защёлку.
    */
   const pageUnloadingRef = useRef(false);
+  const pageUnloadTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const sessionRef = useRef<OpenCodeSessionView | null>(null);
+  const turnRef = useRef<TurnState | null>(null);
   const recoveryRef = useRef<RecoveryState | null>(null);
   const [cancelling, setCancelling] = useState(false);
   /**
@@ -828,7 +851,14 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
   } | null>(null);
   const refreshControllersRef = useRef(new Set<AbortController>());
   const currentRef = useMemo(() => contextRefFromSearch(search), [search]);
-  const busy = loading || creating || modelPending || promptPending || switching || renamePending;
+  const busy =
+    loading ||
+    creating ||
+    modelPending ||
+    promptPending ||
+    switching ||
+    renamePending ||
+    cancelling;
   const chatScroll = useChatScroll({ sessionID: session?.id ?? null, messages });
 
   /**
@@ -938,6 +968,7 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
         controller: null,
         attempt: 0,
         stopped: false,
+        cancelInFlight: false,
       };
       recoveryRef.current = state;
       const withinGrace = (): boolean =>
@@ -1035,6 +1066,12 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
           })
           .catch((reason) => {
             if (state.stopped || generation !== generationRef.current) return;
+            // Навигация/bfcache оборвала status GET: это не доказательство
+            // terminal outcome. Продолжаем polling; pageshow пересоздаст его.
+            if (pageUnloadingRef.current) {
+              schedule();
+              return;
+            }
             // Временный сетевой сбой не доказывает terminal outcome: повторяем в
             // пределах admission grace, затем показываем unconfirmed.
             if (withinGrace()) {
@@ -1193,22 +1230,77 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
   }, [initialize, stopRecovery]);
 
   useEffect(() => {
-    const markUnloading = (): void => {
-      pageUnloadingRef.current = true;
-    };
-    const markRestored = (): void => {
-      // bfcache: страница вернулась, abort старого fetch не terminal outcome.
-      pageUnloadingRef.current = false;
-    };
-    window.addEventListener("beforeunload", markUnloading);
-    window.addEventListener("pagehide", markUnloading);
-    window.addEventListener("pageshow", markRestored);
+    mountedRef.current = true;
     return () => {
-      window.removeEventListener("beforeunload", markUnloading);
-      window.removeEventListener("pagehide", markUnloading);
-      window.removeEventListener("pageshow", markRestored);
+      mountedRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+
+  useEffect(() => {
+    turnRef.current = turn;
+  }, [turn]);
+
+  useEffect(() => {
+    const clearUnloadTimer = (): void => {
+      if (pageUnloadTimerRef.current === null) return;
+      window.clearTimeout(pageUnloadTimerRef.current);
+      pageUnloadTimerRef.current = null;
+    };
+    /**
+     * pagehide — фактическое начало выгрузки/bfcache. beforeunload не
+     * используется: он срабатывает и для отменённой навигации, оставляя
+     * защёлку навсегда. Даже pagehide ограничен по времени.
+     */
+    const markUnloading = (): void => {
+      pageUnloadingRef.current = true;
+      clearUnloadTimer();
+      pageUnloadTimerRef.current = window.setTimeout(() => {
+        pageUnloadTimerRef.current = null;
+        // Навигация отменена: возвращаем обычную обработку abort/ошибок.
+        pageUnloadingRef.current = false;
+      }, opencodeRecoveryTimings.pageUnloadResetMs);
+    };
+    /**
+     * bfcache/cancelled navigation: страница снова активна. Пересоздаём
+     * recovered turn по active record, не отправляя prompt заново. Generation
+     * инвалидирует старый stream/polling, чтобы не было двух писателей.
+     */
+    const restoreAfterNavigation = (): void => {
+      clearUnloadTimer();
+      pageUnloadingRef.current = false;
+      if (!mountedRef.current) return;
+      const currentSession = sessionRef.current;
+      if (currentSession === null) return;
+      if (recoveryRef.current !== null) return;
+      const currentTurn = turnRef.current;
+      if (
+        currentTurn !== null &&
+        terminalPhase(currentTurn.phase) &&
+        currentTurn.generation === generationRef.current
+      ) {
+        return;
+      }
+      const stored = readActiveTurn();
+      if (stored === null || stored.sessionID !== currentSession.id) return;
+      // Старый live stream и его Stop больше не актуальны; recovery станет
+      // единственным источником terminal outcome.
+      cancelSeqRef.current += 1;
+      setCancelling(false);
+      const generation = beginOperation();
+      restoreActiveTurn(currentSession.id, generation);
+    };
+    window.addEventListener("pagehide", markUnloading);
+    window.addEventListener("pageshow", restoreAfterNavigation);
+    return () => {
+      window.removeEventListener("pagehide", markUnloading);
+      window.removeEventListener("pageshow", restoreAfterNavigation);
+      clearUnloadTimer();
+    };
+  }, [beginOperation, restoreActiveTurn]);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => setAttachedRef(null));
@@ -1558,6 +1650,17 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
     const generation = beginOperation();
     const controller = new AbortController();
     promptAbortRef.current = controller;
+    const runtime: PromptRuntime = {
+      generation,
+      sessionID,
+      turnID,
+      controller,
+      sent: false,
+      stopIntent: null,
+      cancelInFlight: false,
+      settled: false,
+    };
+    promptRuntimeRef.current = runtime;
     // Scope этого хода: только tools, пришедшие после его начала.
     const turnTools = new Set<string>();
     turnToolsRef.current = { generation, ids: turnTools };
@@ -1582,10 +1685,6 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
       statusNote: null,
       recovered: false,
     });
-    promptSentRef.current = false;
-    cancelFailedRef.current = false;
-    cancelAcceptedRef.current = false;
-    localStopRef.current = false;
     // Persist стабильного turn до POST: reload даже на этапе подготовки вложений
     // восстановит missing/unconfirmed без повторной отправки prompt.
     writeActiveTurn({
@@ -1613,6 +1712,7 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
       phase: "done" | "cancelled" | "error",
       patch: Partial<TurnState> = {},
     ): void => {
+      runtime.settled = true;
       updateTurn((current) =>
         terminalPhase(current.phase) ? current : { ...current, phase, ...patch },
       );
@@ -1725,7 +1825,7 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
 
       if (stale()) return;
       requestSent = true;
-      promptSentRef.current = true;
+      runtime.sent = true;
       const titleText = promptTitleText(attempt.displayText);
       const response = await fetch(
         `/api/opencode/session/${encodeURIComponent(sessionID)}/prompt`,
@@ -1894,39 +1994,39 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
         }
       }
     } catch (reason) {
-      const cancelFailed = cancelFailedRef.current;
       // Abort без Stop (reload/unmount) не является terminal outcome: active
       // record должен пережить навигацию и восстановиться после reload.
       const wasAborted = controller.signal.aborted;
-      const stopIntent =
-        wasAborted && (cancelAcceptedRef.current || localStopRef.current || cancelFailed);
+      // StopIntent читается из runtime этого хода: late cancel старого turn не
+      // влияет на новый prompt.
+      const stopIntent = wasAborted && !runtime.settled ? runtime.stopIntent : null;
       if (reader !== null) await reader.cancel().catch(() => undefined);
       if (!wasAborted) controller.abort();
       // pagehide надёжнее signal.aborted: Safari/Chrome могут отклонить fetch
-      // при навигации без AbortError и без флага abort.
+      // при навигации без AbortError и без флага abort. Флаг ограничен по
+      // времени, поэтому отменённая навигация не блокирует обработку ошибок.
       if (pageUnloadingRef.current) return;
-      if (wasAborted && !stopIntent) return;
+      if (wasAborted && stopIntent === null) return;
       if (currentGeneration()) {
-        if (stopIntent) {
+        if (stopIntent === "accepted" || stopIntent === "local") {
           finishTools("cancelled");
-          if (cancelFailed) {
-            // Сервер не подтвердил cancel: показывать «Остановлено» нельзя.
-            // Локальный reader уже закрыт, результат остаётся unconfirmed с
-            // ручной проверкой статуса и без auto-retry.
-            settle("error", {
-              reason: "unconfirmed",
-              errorText: "Не удалось остановить OpenCode. Результат не подтверждён.",
-              retryable: false,
-              statusNote: null,
-            });
-          } else {
-            settle("cancelled", {
-              reason: null,
-              errorText: null,
-              retryable: false,
-              statusNote: null,
-            });
-          }
+          settle("cancelled", {
+            reason: null,
+            errorText: null,
+            retryable: false,
+            statusNote: null,
+          });
+        } else if (stopIntent === "failed") {
+          // Сервер не подтвердил cancel: показывать «Остановлено» нельзя.
+          // Локальный reader уже закрыт, результат остаётся unconfirmed с
+          // ручной проверкой статуса и без auto-retry.
+          finishTools("cancelled");
+          settle("error", {
+            reason: "unconfirmed",
+            errorText: "Не удалось остановить OpenCode. Результат не подтверждён.",
+            retryable: false,
+            statusNote: null,
+          });
         } else if (reason instanceof ApiError) {
           // HTTP-ответ до NDJSON — единственное явное server-confirmed
           // non-admission. Повтор разрешён только для 408/429/5xx.
@@ -1964,10 +2064,7 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
         }
       }
       if (promptAbortRef.current === controller) promptAbortRef.current = null;
-      promptSentRef.current = false;
-      cancelFailedRef.current = false;
-      cancelAcceptedRef.current = false;
-      localStopRef.current = false;
+      if (promptRuntimeRef.current === runtime) promptRuntimeRef.current = null;
       if (currentGeneration()) setPromptPending(false);
     }
   };
@@ -2116,50 +2213,89 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
   /**
    * Stop сначала отменяет turn на сервере (original client turnID; сервер
    * разрешает admitted alias), и только затем закрывает локальный reader.
-   * Один cancel на клик; неуспешный cancel не превращается в подтверждённый
-   * cancelled.
+   * Cancel принадлежит конкретному turn: после каждого await проверяются
+   * mounted, generation, точная identity и отсутствие terminal. Пока cancel
+   * не завершён (включая bounded timeout), новый prompt заблокирован busy.
    */
   const stopTurn = async (): Promise<void> => {
     const current = turn;
     if (current === null || current.generation !== generationRef.current) return;
-    if (cancelInFlightRef.current) return;
-    if (!current.recovered && !promptSentRef.current) {
-      // Prompt ещё не ушёл: серверного turn нет, отменяем только локальную работу.
-      localStopRef.current = true;
-      promptAbortRef.current?.abort();
-      return;
-    }
-    cancelInFlightRef.current = true;
-    cancelFailedRef.current = false;
-    setCancelling(true);
+    if (terminalPhase(current.phase)) return;
     const sessionID = current.sessionID;
     const turnID = current.turnID;
     const generation = current.generation;
+
+    const runtime = current.recovered ? null : promptRuntimeRef.current;
+    const recovery = current.recovered ? recoveryRef.current : null;
+    if (!current.recovered) {
+      if (
+        runtime === null ||
+        runtime.generation !== generation ||
+        runtime.turnID !== turnID ||
+        runtime.cancelInFlight
+      ) {
+        return;
+      }
+      if (!runtime.sent) {
+        // Prompt ещё не ушёл: серверного turn нет, отменяем только локальную работу.
+        runtime.stopIntent = "local";
+        runtime.controller.abort();
+        return;
+      }
+    } else if (
+      recovery === null ||
+      recovery.stopped ||
+      recovery.generation !== generation ||
+      recovery.turnID !== turnID ||
+      recovery.cancelInFlight
+    ) {
+      return;
+    }
+
+    const token = ++cancelSeqRef.current;
+    if (runtime !== null) runtime.cancelInFlight = true;
+    if (recovery !== null) recovery.cancelInFlight = true;
+    setCancelling(true);
+
+    const cancelController = new AbortController();
+    const timeout = window.setTimeout(
+      () => cancelController.abort(),
+      opencodeRecoveryTimings.cancelTimeoutMs,
+    );
+    const sameRecoveredTurn = (): boolean =>
+      mountedRef.current &&
+      recovery !== null &&
+      recoveryRef.current === recovery &&
+      !recovery.stopped &&
+      generation === generationRef.current;
+
     try {
-      const response = await fetch(
+      const result = await request<unknown>(
         `/api/opencode/session/${encodeURIComponent(sessionID)}/cancel`,
         {
           method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-kanbaner-client": "ui",
-          },
+          headers: { "content-type": "application/json" },
           body: JSON.stringify({ turnID }),
+          signal: cancelController.signal,
         },
       );
-      if (!response.ok) {
-        try {
-          await envelope<never>(response);
-        } catch (reason) {
-          if (reason instanceof ApiError) throw reason;
-          throw new ApiError("Не удалось остановить OpenCode", response.status, "INTERNAL_ERROR");
-        }
+      // Строгий контракт: accepted:true и ровно тот turnID, который отправлен.
+      // accepted:false, чужой ID и malformed data означают unconfirmed cancel.
+      if (!isRecord(result) || result.accepted !== true || result.turnID !== turnID) {
+        throw new Error("CANCEL_NOT_CONFIRMED");
       }
+      if (!mountedRef.current || generation !== generationRef.current) return;
       if (current.recovered) {
+        if (!sameRecoveredTurn()) return;
+        // После await могли прийти terminal/pageshow: late accepted не
+        // перезаписывает уже подтверждённый исход.
         stopRecovery();
         clearActiveTurnFor(sessionID, turnID);
         setTurn((state) =>
-          state !== null && state.generation === generation && state.turnID === turnID
+          state !== null &&
+          state.generation === generation &&
+          state.turnID === turnID &&
+          !terminalPhase(state.phase)
             ? {
                 ...state,
                 phase: "cancelled",
@@ -2173,21 +2309,33 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
         );
         setPromptPending(false);
         setHistoryVersion((version) => version + 1);
-      } else {
-        // Принятый server cancel: закрываем локальный NDJSON reader. Флаг
-        // отличает пользовательскую отмену от abort при reload/unmount.
-        cancelAcceptedRef.current = true;
-        promptAbortRef.current?.abort();
+        return;
       }
+      if (
+        runtime === null ||
+        promptRuntimeRef.current !== runtime ||
+        runtime.generation !== generation ||
+        runtime.turnID !== turnID ||
+        runtime.settled
+      ) {
+        return;
+      }
+      // Принятый server cancel: закрываем reader именно этого turn. Новый
+      // prompt уже не мог стартовать, пока cancelling=true.
+      runtime.stopIntent = "accepted";
+      runtime.controller.abort();
     } catch (reason) {
-      cancelFailedRef.current = true;
+      if (!mountedRef.current || generation !== generationRef.current) return;
       if (current.recovered) {
+        if (!sameRecoveredTurn()) return;
         // Ход мог остаться running на сервере: не показываем cancelled, но и
-        // не запускаем auto-retry. Manual status check остаётся доступен, а
-        // active record сохраняется для повторного восстановления после reload.
+        // не запускаем auto-retry. Active record сохраняется для reload.
         stopRecovery();
         setTurn((state) =>
-          state !== null && state.generation === generation && state.turnID === turnID
+          state !== null &&
+          state.generation === generation &&
+          state.turnID === turnID &&
+          !terminalPhase(state.phase)
             ? {
                 ...state,
                 phase: "error",
@@ -2203,14 +2351,26 @@ export function OpenCodePanel({ search }: OpenCodePanelProps) {
             : state,
         );
         setPromptPending(false);
-      } else {
-        // Reader закрывается; catch runPrompt увидит cancelFailedRef и покажет
-        // unconfirmed вместо cancelled.
-        promptAbortRef.current?.abort();
+        return;
       }
+      if (
+        runtime === null ||
+        promptRuntimeRef.current !== runtime ||
+        runtime.generation !== generation ||
+        runtime.turnID !== turnID ||
+        runtime.settled
+      ) {
+        return;
+      }
+      // Reader закрывается; catch runPrompt увидит stopIntent failed и покажет
+      // unconfirmed вместо cancelled.
+      runtime.stopIntent = "failed";
+      runtime.controller.abort();
     } finally {
-      cancelInFlightRef.current = false;
-      if (generation === generationRef.current) setCancelling(false);
+      window.clearTimeout(timeout);
+      if (runtime !== null) runtime.cancelInFlight = false;
+      if (recovery !== null) recovery.cancelInFlight = false;
+      if (mountedRef.current && cancelSeqRef.current === token) setCancelling(false);
     }
   };
 
