@@ -7,6 +7,7 @@ import type { SuggestionMenuOptions } from "@blocknote/core";
 import { ru } from "@blocknote/core/locales";
 import {
   getDefaultReactSlashMenuItems,
+  GridSuggestionMenuController,
   SuggestionMenuController,
   useCreateBlockNote,
 } from "@blocknote/react";
@@ -89,6 +90,7 @@ interface EditorViewProps {
   readonly editable: boolean;
   readonly className: string;
   readonly slashMenu: boolean;
+  readonly emojiPicker: boolean;
   readonly onChange: () => void;
   readonly children?: ReactNode;
 }
@@ -689,6 +691,7 @@ export function MarkdownNoteEditor({
           editable={!locked}
           className="kne-blocknote"
           slashMenu={false}
+          emojiPicker={false}
           onChange={() => {
             if (!initializedRef.current || suppressChangeRef.current) return;
             // setEditable и прочие технические события эмитят change без
@@ -727,11 +730,14 @@ export function MarkdownNoteEditor({
           }}
         >
           {locked ? null : (
-            <SuggestionMenuController
-              triggerCharacter="/"
-              getItems={getSlashMenuItems}
-              shouldOpen={shouldOpenSlashMenu}
-            />
+            <>
+              <SuggestionMenuController
+                triggerCharacter="/"
+                getItems={getSlashMenuItems}
+                shouldOpen={shouldOpenSlashMenu}
+              />
+              <GridSuggestionMenuController triggerCharacter=":" columns={10} />
+            </>
           )}
         </EditorView>
         {!ready && error === null ? (
