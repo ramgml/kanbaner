@@ -645,7 +645,9 @@ export function KanbanCard({
       }}
       className="flex flex-col gap-1.5 rounded-lg border bg-card p-2.5 text-card-foreground transition-shadow"
       style={{
-        borderColor: selected ? "var(--ring)" : "var(--border)",
+        borderTopColor: selected ? "var(--ring)" : "var(--border)",
+        borderRightColor: selected ? "var(--ring)" : "var(--border)",
+        borderBottomColor: selected ? "var(--ring)" : "var(--border)",
         borderLeftColor: priorityAccent.stripeColor,
         borderLeftWidth: "3px",
         opacity: dragging || pending ? 0.62 : 1,
