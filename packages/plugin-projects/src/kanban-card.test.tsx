@@ -121,7 +121,7 @@ describe("KanbanCard", () => {
     expect(onOpen).toHaveBeenCalledTimes(2);
   });
 
-  it("размещает доступный чекбокс в нижнем правом футере и не открывает карточку", () => {
+  it("размещает чекбокс в общем нижнем ряду справа и не открывает карточку", () => {
     const onOpen = vi.fn();
     const onDragStart = vi.fn();
     const onBulkToggle = vi.fn();
@@ -144,13 +144,21 @@ describe("KanbanCard", () => {
     expect(checkbox).toBeChecked();
     expect(checkbox).toHaveClass("size-5");
     expect(hitTarget).toHaveClass("size-10");
-    // Чекбокс вынесен из header-controls в собственный footer.
+    // Чекбокс вынесен из header-controls в общий нижний ряд с metadata.
     expect(screen.queryByTestId("kanban-card-controls-task-1")).not.toContainElement(hitTarget);
+    expect(footer).toContainElement(metadata);
     expect(footer).toContainElement(hitTarget);
+    // Metadata слева, галочка справа: у них один footer-родитель.
+    expect(metadata.parentElement).toBe(footer);
+    expect(hitTarget.parentElement).toBe(footer);
+    expect(footer.children).toHaveLength(2);
     expect(footer).toHaveClass("mt-auto");
-    expect(footer).toHaveClass("justify-end");
+    expect(footer).toHaveClass("flex");
+    expect(footer).toHaveClass("items-center");
+    expect(footer).not.toHaveClass("justify-end");
+    expect(hitTarget).toHaveClass("ml-auto");
     expect(
-      metadata.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING,
+      metadata.compareDocumentPosition(hitTarget) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
 
     fireEvent.pointerDown(checkbox, { clientX: 10, clientY: 10 });
@@ -165,7 +173,7 @@ describe("KanbanCard", () => {
     expect(card).toBeInTheDocument();
   });
 
-  it("скрывает чекбокс и футер при showCheckbox=false", () => {
+  it("скрывает чекбокс, но оставляет metadata в footer при showCheckbox=false", () => {
     act(() => {
       setCardDisplay("project-1", { ...CARD_DISPLAY_DEFAULT, showCheckbox: false });
     });
@@ -174,7 +182,15 @@ describe("KanbanCard", () => {
 
     expect(screen.queryByTestId("kanban-bulk-check-task-1")).toBeNull();
     expect(screen.queryByTestId("kanban-bulk-check-target-task-1")).toBeNull();
-    expect(screen.queryByTestId("kanban-card-footer-task-1")).toBeNull();
+
+    const footer = screen.getByTestId("kanban-card-footer-task-1");
+    const metadata = screen.getByTestId("kanban-card-metadata-task-1");
+
+    // Footer не исчезает: он держит видимые metadata без отдельной строки.
+    expect(footer).toContainElement(metadata);
+    expect(metadata.parentElement).toBe(footer);
+    expect(footer.children).toHaveLength(1);
+    expect(footer).not.toHaveClass("justify-end");
   });
 
   it("показывает приоритет, срок и подзадачи только иконками с полным текстом", () => {
@@ -671,11 +687,36 @@ describe("KanbanCard", () => {
     expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
     expect(screen.queryByTestId("kanban-subtasks-task-1")).toBeNull();
 
+    // Одиночная галочка остаётся в footer у правого края (ml-auto), а не
+    // уезжает влево из-за justify-between.
+    const onlyCheckboxFooter = screen.getByTestId("kanban-card-footer-task-1");
+    const onlyTarget = screen.getByTestId("kanban-bulk-check-target-task-1");
+
+    expect(onlyCheckboxFooter).toContainElement(onlyTarget);
+    expect(onlyCheckboxFooter.children).toHaveLength(1);
+    expect(onlyTarget).toHaveClass("ml-auto");
+    expect(onlyCheckboxFooter).not.toHaveClass("justify-end");
+
     // Цветная полоса приоритета остаётся частью карточки, скрывается только поле.
     const card = screen.getByTestId("kanban-card-task-1");
 
     expect(card.style.borderLeftWidth).toBe("3px");
     expect(card.style.borderLeftColor).not.toBe("");
+
+    act(() => {
+      setCardDisplay("project-1", {
+        priority: false,
+        due: false,
+        subtasks: false,
+        showCheckbox: false,
+      });
+    });
+
+    // Всё скрыто: нет ни footer, ни metadata, ни пустой высоты под них.
+    expect(screen.queryByTestId("kanban-card-footer-task-1")).toBeNull();
+    expect(screen.queryByTestId("kanban-card-metadata-task-1")).toBeNull();
+    expect(screen.queryByTestId("kanban-bulk-check-task-1")).toBeNull();
+    expect(screen.queryByTestId("kanban-bulk-check-target-task-1")).toBeNull();
 
     act(() => {
       setCardDisplay("project-1", { ...CARD_DISPLAY_DEFAULT, priority: true, due: false });
@@ -684,6 +725,70 @@ describe("KanbanCard", () => {
     expect(screen.getByTestId("kanban-priority-task-1")).toBeInTheDocument();
     expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
     expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
+  });
+
+  it("не рендерит срок без даты и не создаёт пустых metadata/footer", () => {
+    const undatedCases: Array<string | null> = [null, "", "   "];
+
+    for (const dueAt of undatedCases) {
+      // Нет даты: бейджа и текста «Срок не задан» нет, но остальные metadata
+      // остаются и по-прежнему живут в общем footer.
+      act(() => {
+        setCardDisplay("project-1", { ...CARD_DISPLAY_DEFAULT });
+      });
+
+      renderCard(makeTask({ dueAt }));
+
+      expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
+      expect(screen.getByTestId("kanban-card-task-1")).not.toHaveTextContent("Срок не задан");
+      expect(screen.getByTestId("kanban-priority-task-1")).toBeInTheDocument();
+      expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
+      expect(screen.getByTestId("kanban-card-footer-task-1")).toContainElement(
+        screen.getByTestId("kanban-card-metadata-task-1"),
+      );
+
+      cleanup();
+
+      // Срок включён настройкой, но даты нет: нет ни metadata, ни footer,
+      // ни пустой высоты под ними.
+      act(() => {
+        setCardDisplay("project-1", {
+          priority: false,
+          due: true,
+          subtasks: false,
+          showCheckbox: false,
+        });
+      });
+
+      renderCard(makeTask({ dueAt }));
+
+      expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
+      expect(screen.queryByTestId("kanban-card-metadata-task-1")).toBeNull();
+      expect(screen.queryByTestId("kanban-card-footer-task-1")).toBeNull();
+
+      cleanup();
+    }
+  });
+
+  it("показывает бейдж срока при заданной дате и скрывает его только настройкой due", () => {
+    const today = new Date().toISOString().slice(0, 10);
+
+    renderCard(makeTask({ dueAt: `${today}T00:00:00.000Z` }));
+
+    const due = screen.getByTestId("kanban-due-task-1");
+
+    expect(due).toHaveAttribute("aria-label", "Срок сегодня");
+    expect(due).toHaveAttribute("title", expect.stringContaining("сегодня"));
+
+    act(() => {
+      setCardDisplay("project-1", { ...CARD_DISPLAY_DEFAULT, due: false });
+    });
+
+    expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
+    // Другие metadata не задеты.
+    expect(screen.getByTestId("kanban-priority-task-1")).toBeInTheDocument();
+    expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
+    expect(screen.getByTestId("kanban-card-footer-task-1")).toBeInTheDocument();
   });
 
   it("не применяет настройки чужого проекта", () => {
