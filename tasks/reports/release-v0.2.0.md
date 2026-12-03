@@ -1,7 +1,8 @@
 # Release v0.2.0
 
-Статус: **проверен и готов к публикации**. Дата: 2026-12-03. Ветка:
-`release/0.2.0`. Рабочее дерево: `.worktrees/release-0.2.0`.
+Статус: **опубликован**. Дата: 2026-12-03. `main`, annotated tag, stable
+GitHub Release и assets проверены; `dev` переведён на `0.3.0-dev.0`. Ветка
+`release/0.2.0` и её рабочее дерево удалены после интеграции.
 
 Release notes: `b537475`; версии: `f7d7ba40df648fa0b7c509476deac316deb4510d`
 (`chore: release v0.2.0`); уточнение публикации: `609a864`.
@@ -76,9 +77,10 @@ Chromium.
 - [x] Online `.backup()` активного provider через production test hook:
       **102400 bytes / 25 pages**, `integrity: ok`. Offline restore выполнен в
       новый каталог; после запуска project/search проверки успешны.
-- [x] Установка и production build из архива исходников `release/0.2.0`;
-      frozen install, lockfile/README/CHANGELOG, native SQLite/FTS5 успешны.
-      Финальный архив будет пересоздан и проверен от annotated tag.
+- [x] Установка и production build из архива исходников: precheck от
+      `release/0.2.0` и финальная проверка архива от annotated tag `v0.2.0`
+      успешны. Frozen install, lockfile/README/CHANGELOG, native SQLite/FTS5 и
+      production build подтверждены.
 - [x] Проверка отсутствия секретов: tracked data/private-key paths и
       high-confidence token/private-key markers в дереве и истории не найдены.
       Единственный env-подобный путь — шаблон `.env.example`. Dedicated
@@ -93,18 +95,29 @@ marker hits. Runtime smoke расположен в
 
 ## Публикация
 
-Заполняется после фактической публикации. Порядок публикации:
-
-1. Merge release-ветки в `main` через `--no-ff` и проверки на `main`.
-2. Annotated tag `v0.2.0` на коммите `main`.
-3. Обратный merge release-ветки в `dev` и проверки на `dev`.
-4. Установка следующей development-версии `0.3.0-dev.0` в `dev`.
-5. Удаление release-ветки после успешной интеграции.
-6. GitHub Release и source archive от `v0.2.0` с lockfile, документацией,
-   changelog и SHA-256 assets.
-
-Release review не нашло blocker/high/medium. Его low о порядке публикации
-исправлен этим нумерованным планом.
+- Merge `release/0.2.0` в `main`: **`b67fa4487954c56a94f6aa7c71e0a7b8911e53f0`**
+  (`merge: release v0.2.0`). Tree совпадает с проверенным release HEAD
+  `75e7a7c`; полный `pnpm check` на `main` зелёный.
+- Annotated tag: **`v0.2.0`**, tag object
+  `389b96368f06c9b3e59aad9d4869a1f1b2db9032`, dereferenced commit
+  `b67fa4487954c56a94f6aa7c71e0a7b8911e53f0`. `origin/main` и tag опубликованы
+  без force-push.
+- Обратный merge в `dev`: **`bfadee660ab0c62b1ae9300a41d505a393f70762`**.
+  Из-за cwd основного checkout он был выполнен до merge в `main`; до публикации
+  обе ветки получили отдельные зелёные полные `pnpm check`, а tree обоих merge
+  совпал с release HEAD. Затем `origin/dev` опубликован после `main` и tag.
+- Следующая development-версия `0.3.0-dev.0`: version commit `2927f998`, merge
+  **`0daafe81390d0d83ef9055e9ccd9d2627f02f886`**; merge queue повторно
+  выполнила format/lint/typecheck/test/build на ветке и `dev`.
+- Release-ветка `release/0.2.0` и worktree удалены после успешной интеграции.
+- GitHub Release: https://github.com/ramgml/kanbaner/releases/tag/v0.2.0 —
+  stable (`isDraft=false`, `isPrerelease=false`), опубликован 2026-12-03.
+- Assets: `kanbaner-0.2.0.tar.gz` (**1797282 bytes**) и
+  `kanbaner-0.2.0.tar.gz.sha256`. Архив создан от annotated tag и повторно
+  прошёл frozen install, native SQLite/FTS5 и production build.
+- SHA-256:
+  **`fada3ed7fb9b742e02a6088237c785c32ad74f419e9ea3b848e7730777671990`**.
+  Оба assets скачаны после публикации; checksum скачанного архива совпал.
 
 ## Известные ограничения
 
