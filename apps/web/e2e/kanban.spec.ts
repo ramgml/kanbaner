@@ -2265,6 +2265,70 @@ test.describe("канбан в production shell", () => {
       await expectNoHorizontalOverflow(page);
     });
 
+    test("сохраняет акцент приоритета после выбора карточки и обновления тегов", async ({
+      page,
+    }) => {
+      const projectTitle = uniqueTitle("Проект приоритета и тегов");
+      const taskTitle = uniqueTitle("Высокий приоритет и теги");
+      const tagText = uniqueTitle("метка");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, {
+        projectTitle,
+        title: taskTitle,
+        priority: "high",
+      });
+
+      await openKanban(page, projectTitle);
+
+      const taskCard = card(page, taskId);
+      const badge = page.getByTestId(`kanban-priority-${taskId}`);
+
+      await expect(taskCard).toHaveAttribute("data-priority", "high");
+      await expect(badge).toHaveAttribute("data-priority", "high");
+      await expect
+        .poll(() => computedCss(page, `kanban-card-${taskId}`, "border-left-width"))
+        .toBe("3px");
+
+      const beforeLeft = await computedCss(page, `kanban-card-${taskId}`, "border-left-color");
+      const beforeRight = await computedCss(page, `kanban-card-${taskId}`, "border-right-color");
+
+      // Полоса — акцент приоритета, а не обычная серая граница.
+      expect(beforeLeft).not.toBe(beforeRight);
+
+      // Открытие карточки переводит selected false→true: левая полоса
+      // приоритета не должна сбрасываться shorthand-границей.
+      await openCardModal(page, taskId, taskTitle);
+      await expect
+        .poll(() => computedCss(page, `kanban-card-${taskId}`, "border-left-color"))
+        .toBe(beforeLeft);
+
+      // Меняем только теги существующим inline quick-save путём.
+      await editTaskInModal(page, { tags: tagText });
+      await closeCardModal(page);
+
+      // Сразу без reload: приоритет и акцент не потеряны, тег сохранён.
+      await expect(taskCard).toHaveAttribute("data-priority", "high");
+      await expect(badge).toHaveAttribute("data-priority", "high");
+      await expect
+        .poll(() => computedCss(page, `kanban-card-${taskId}`, "border-left-color"))
+        .toBe(beforeLeft);
+      await expect(taskCard).toContainText(tagText);
+
+      // И после reload приоритет, цвет и тег остаются прежними.
+      await page.reload();
+      await expect(page.getByTestId("kanban-view")).toBeVisible();
+      await expect(page.getByTestId("kanban-board-title")).toHaveText(projectTitle);
+
+      await expect(taskCard).toHaveAttribute("data-priority", "high");
+      await expect(badge).toHaveAttribute("data-priority", "high");
+      await expect
+        .poll(() => computedCss(page, `kanban-card-${taskId}`, "border-left-color"))
+        .toBe(beforeLeft);
+      await expect(taskCard).toContainText(tagText);
+    });
+
     test("сохраняет читаемый фон палитры в light и dark темах", async ({ page }) => {
       const projectTitle = uniqueTitle("Проект тем палитры");
 

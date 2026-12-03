@@ -828,6 +828,36 @@ describe("KanbanCard", () => {
     }
   });
 
+  it("сохраняет акцент приоритета при выборе и снятии выбора карточки", () => {
+    const task = makeTask({ id: "task-selected-priority", priority: "high" });
+    const { rerender } = renderCard(task);
+
+    const initial = screen.getByTestId("kanban-card-task-selected-priority");
+    const initialLeft = initial.style.borderLeftColor;
+
+    expect(initialLeft).toContain("var(--destructive)");
+
+    rerender(<KanbanCard {...cardProps(task, { selected: true })} />);
+
+    const selected = screen.getByTestId("kanban-card-task-selected-priority");
+    const selectedBadge = screen.getByTestId("kanban-priority-task-selected-priority");
+
+    expect(selected.style.borderLeftColor).toBe(initialLeft);
+    expect(selectedBadge).toHaveAttribute("data-priority", "high");
+    expect(selected.style.borderTopColor).toContain("var(--ring)");
+    expect(selected.style.borderRightColor).toContain("var(--ring)");
+    expect(selected.style.borderBottomColor).toContain("var(--ring)");
+
+    rerender(<KanbanCard {...cardProps(task, { selected: false })} />);
+
+    const unselected = screen.getByTestId("kanban-card-task-selected-priority");
+
+    expect(unselected.style.borderLeftColor).toBe(initialLeft);
+    expect(unselected.style.borderTopColor).toContain("var(--border)");
+    expect(unselected.style.borderRightColor).toContain("var(--border)");
+    expect(unselected.style.borderBottomColor).toContain("var(--border)");
+  });
+
   it("подавляет click после drag и не мешает обычному открытию", () => {
     const onOpen = vi.fn();
     let suppress = true;
