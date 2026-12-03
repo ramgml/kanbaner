@@ -53,6 +53,20 @@ export type QuickDraftField = "column" | "due" | "tags";
 /** Поле карточки с inline-редактором. */
 export type InlineField = "title" | "description";
 
+/**
+ * Цель внутри select приоритета.
+ *
+ * Нативный список раскрывается в рамках одного mouse-жеста. Если начать
+ * autosave на pointerdown, `busy` отключит select до выбора и браузер
+ * закроет список. Такой жест обрабатывается отдельно: черновик и приоритет
+ * сохраняются одной partial-командой на `change`.
+ */
+function isPrioritySelectTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element && target.closest('[data-testid="kanban-modal-priority"]') !== null
+  );
+}
+
 /** Markdown-ссылки и контролы внутри display не должны запускать inline-редактор. */
 function isInteractiveInlineTarget(target: EventTarget, currentTarget: HTMLElement): boolean {
   if (!(target instanceof Element)) {
@@ -396,6 +410,13 @@ export function TaskModal({
         return;
       }
 
+      // Нативный select приоритета должен получить весь жест до выбора:
+      // autosave на pointerdown ставит busy и отключает контрол. Сохраняет
+      // его `onPriority` вместе с черновиком одной командой.
+      if (isPrioritySelectTarget(event.target)) {
+        return;
+      }
+
       restoreDisplayOnInlineEndRef.current = false;
       outsideFocusTargetRef.current =
         event.target instanceof Element
@@ -726,6 +747,12 @@ export function TaskModal({
     // редактирование не завершает. Клик по свободной области даёт
     // relatedTarget=null и сохраняет черновик.
     if (busy || (nextTarget instanceof Node && event.currentTarget.contains(nextTarget))) {
+      return;
+    }
+
+    // Фокус ушёл на select приоритета: autosave отложен до выбора, чтобы
+    // busy не отключил контрол посреди native-жеста.
+    if (isPrioritySelectTarget(nextTarget)) {
       return;
     }
 

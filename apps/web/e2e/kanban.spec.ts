@@ -4170,6 +4170,79 @@ test.describe("канбан в production shell", () => {
       await expectRenderedDescription();
     });
 
+    test("первый клик по приоритету после inline-title сохраняет оба поля без конфликта", async ({
+      page,
+    }) => {
+      const projectTitle = uniqueTitle("Проект приоритета после inline");
+      const taskTitle = uniqueTitle("Задача приоритета после inline");
+      const updatedTitle = uniqueTitle("Заголовок и приоритет одним кликом");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+
+      await openKanban(page, projectTitle);
+
+      const requestBodies = captureTaskUpdateBodies(page);
+      const modal = await openCardModal(page, taskId, taskTitle);
+      const priority = page.getByTestId("kanban-modal-priority");
+
+      await expect(modal).toHaveAttribute("data-variant", "desktop");
+      await expect(priority).toHaveValue("medium");
+
+      // Изменяем заголовок inline, но не сохраняем его заранее.
+      await page.getByTestId("kanban-modal-title").click();
+
+      const titleInput = page.getByTestId("kanban-title-input");
+
+      await expect(titleInput).toBeFocused();
+      await titleInput.fill(updatedTitle);
+
+      // Реальный mouse-жест по select: autosave не должен отключать контрол
+      // до выбора, иначе native-список закрывается и нужен повторный клик.
+      const box = await priority.boundingBox();
+
+      expect(box).not.toBeNull();
+
+      if (box === null) {
+        return;
+      }
+
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.up();
+
+      // Исходный код сразу отправлял отдельный title-update (busy → disabled).
+      await page.waitForTimeout(500);
+      expect(requestBodies).toHaveLength(0);
+      await expect(priority).toBeEnabled();
+
+      await priority.selectOption("high");
+
+      await expect.poll(() => requestBodies.length).toBe(1);
+
+      const body = requestBodies[0] ?? "";
+
+      expect(body).toContain("kanbaner.tasks.task.update");
+      expect(body).toContain(updatedTitle);
+      expect(body).toContain('"priority":"high"');
+      expect(body).toContain('"expectedVersion":1');
+
+      await expect(priority).toHaveValue("high");
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(updatedTitle);
+      await expect(page.getByTestId("kanban-modal")).toHaveAttribute("data-task-version", "2");
+      await expect(page.getByTestId("task-details-error")).toHaveCount(0);
+      await expect(page.getByTestId("kanban-inline-stale")).toHaveCount(0);
+
+      // Оба изменения сохранились на сервере.
+      await page.reload();
+      await expect(page.getByTestId("kanban-view")).toBeVisible();
+      await filterByProject(page, projectTitle);
+      await expect(page.getByTestId("kanban-details")).toBeVisible();
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(updatedTitle);
+      await expect(page.getByTestId("kanban-modal-priority")).toHaveValue("high");
+    });
+
     test("создаёт подзадачу в модале, открывает её и меняет статус", async ({ page }) => {
       const projectTitle = uniqueTitle("Проект подзадач модала");
       const parentTitle = uniqueTitle("Родитель модала");

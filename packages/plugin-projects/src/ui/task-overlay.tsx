@@ -854,6 +854,49 @@ export function TaskOverlay({
     }
   };
 
+  /**
+   * Атомарно сохраняет изменённое inline-поле и выбранный приоритет.
+   *
+   * После правки title/description пользователь открывает select приоритета
+   * первым жестом. Отдельный inline-autosave на pointerdown поставил бы
+   * `busy` и отключил select до выбора, поэтому обе правки уходят одной
+   * partial-командой с версией, зафиксированной при открытии редактора.
+   */
+  const saveInlineWithPriority = async (
+    patch: Pick<TaskUpdateInput, "title" | "descriptionMarkdown">,
+    priority: TaskPriority,
+    session: InlineEditSession,
+  ): Promise<void> => {
+    if (busyRef.current) {
+      return;
+    }
+
+    const input: TaskUpdateInput = {
+      id: session.taskId,
+      expectedVersion: session.expectedVersion,
+      ...patch,
+      priority,
+    };
+
+    setInlineError(null);
+
+    const pendingId = beginPendingEdit("inline");
+
+    try {
+      await runCommand(async (token) => {
+        await invokeJson(invoke, TASKS_COMMAND_IDS.taskUpdate, input as unknown as JsonValue);
+
+        if (generationRef.current === token.generation) {
+          setInlineSession((current) =>
+            current !== null && current.taskId === session.taskId ? null : current,
+          );
+        }
+      });
+    } finally {
+      endPendingEdit(pendingId);
+    }
+  };
+
   const updateTask = async (
     patch: Partial<TaskUpdateInput>,
     kind: PendingEditKind = "other",
@@ -920,6 +963,40 @@ export function TaskOverlay({
   };
 
   const changePriority = (priority: TaskPriority): void => {
+    if (currentTask === null) {
+      return;
+    }
+
+    const session = activeInlineSession;
+
+    if (session !== null && inlineValueChanged(session)) {
+      if (session.field === "title") {
+        const title = session.draft.trim();
+
+        // Невалидный заголовок нельзя отправить вместе с приоритетом, а
+        // отдельная priority-команда оставила бы dirty inline со старой
+        // версией и самонаведённый конфликт. Черновик и приоритет остаются
+        // несохранёнными до исправления заголовка.
+        if (title.length === 0) {
+          setInlineError("Укажите название задачи");
+          return;
+        }
+
+        void saveInlineWithPriority({ title }, priority, session);
+        return;
+      }
+
+      void saveInlineWithPriority({ descriptionMarkdown: session.draft }, priority, session);
+      return;
+    }
+
+    if (session !== null) {
+      // Редактор открыт без изменений: приоритет сохраняется обычной
+      // командой, а пустая inline-сессия закрывается.
+      setInlineSession(null);
+      setInlineError(null);
+    }
+
     void updateTask({ priority });
   };
 
