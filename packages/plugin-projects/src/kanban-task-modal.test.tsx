@@ -1279,6 +1279,386 @@ describe("TaskOverlay Trello-модал", () => {
     });
   });
 
+  it("pending inline-save A не переиспользуется при закрытии и сохранении B", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [
+        makeTask("a", { title: "Задача A", status: "todo" }),
+        makeTask("b", { title: "Задача B", status: "in_progress", position: 0 }),
+      ],
+    };
+    let releaseA: (() => void) | null = null;
+    const operations = createOperations(board, {
+      "kanbaner.tasks.task.update": (input) => {
+        const values = inputOf(input);
+        const id = String(values.id);
+
+        if (id === "a") {
+          return new Promise<UiOperationResult>((resolve) => {
+            releaseA = () => {
+              const task = getTask(board, "a") as Task;
+              const updated: Task = { ...task, title: "Поздний A", version: task.version + 1 };
+
+              board.tasks = board.tasks.map((candidate) =>
+                candidate.id === updated.id ? updated : candidate,
+              );
+              resolve(ok({ task: updated, resource: {}, eventId: "event" }));
+            };
+          });
+        }
+
+        const task = getTask(board, id) as Task;
+
+        if (task.version !== values.expectedVersion) {
+          return fail("VERSION_CONFLICT");
+        }
+
+        const updated: Task = {
+          ...task,
+          ...(typeof values.title === "string" ? { title: values.title } : {}),
+          version: task.version + 1,
+        };
+
+        board.tasks = board.tasks.map((candidate) =>
+          candidate.id === updated.id ? updated : candidate,
+        );
+
+        return ok({ task: updated, resource: {}, eventId: "event" });
+      },
+    });
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+
+    fireEvent.change(titleInput, { target: { value: "Черновик A" } });
+    fireEvent.blur(titleInput, { relatedTarget: screen.getByTestId("kanban-modal-due") });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+
+    // Pending inline-save владеет только своим полем: карточку можно закрыть.
+    fireEvent.click(screen.getByTestId("kanban-details-close"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-details")).toBeNull();
+    });
+
+    await openTask("b");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInputB = await screen.findByTestId("kanban-title-input");
+
+    fireEvent.change(titleInputB, { target: { value: "Черновик B" } });
+    fireEvent.blur(titleInputB, { relatedTarget: screen.getByTestId("kanban-modal-due") });
+
+    // Promise A не должен становиться single-flight для B: команда B уходит
+    // со своей версией и своим телом.
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(2);
+    });
+    expect(inputOf(updateCalls()[1]?.input ?? {})).toEqual({
+      id: "b",
+      expectedVersion: 1,
+      title: "Черновик B",
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-modal-title")).toHaveTextContent("Черновик B");
+    });
+
+    await act(async () => {
+      releaseA?.();
+      await Promise.resolve();
+    });
+
+    // Поздний success A не меняет UI B и не создаёт новых команд.
+    expect(updateCalls()).toHaveLength(2);
+    expect(screen.getByTestId("kanban-modal-title")).toHaveTextContent("Черновик B");
+    expect(screen.getByTestId("kanban-modal")).toHaveAttribute("data-task-version", "2");
+    expect(screen.queryByTestId("task-details-error")).toBeNull();
+  });
+
+  it("pending inline-save A не переиспользуется после A→close→A", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { title: "Задача A", status: "todo" })],
+    };
+    let releaseOld: (() => void) | null = null;
+    let oldInput: JsonValue | null = null;
+    let pending = true;
+    const operations = createOperations(board, {
+      "kanbaner.tasks.task.update": (input) => {
+        const values = inputOf(input);
+        const id = String(values.id);
+        const apply = (): UiOperationResult => {
+          const current = getTask(board, id);
+
+          if (current === undefined) {
+            return fail("NOT_FOUND");
+          }
+
+          // Старая команда приходит со старой версией и получает конфликт,
+          // как на реальном сервере после успешного сохранения новой сессии.
+          if (current.version !== values.expectedVersion) {
+            return fail("VERSION_CONFLICT");
+          }
+
+          const updated: Task = {
+            ...current,
+            ...(typeof values.title === "string" ? { title: values.title } : {}),
+            version: current.version + 1,
+          };
+
+          board.tasks = board.tasks.map((candidate) =>
+            candidate.id === updated.id ? updated : candidate,
+          );
+
+          return ok({ task: updated, resource: {}, eventId: "event" });
+        };
+
+        if (pending) {
+          pending = false;
+          oldInput = input;
+
+          return new Promise<UiOperationResult>((resolve) => {
+            releaseOld = () => {
+              resolve(apply());
+            };
+          });
+        }
+
+        return apply();
+      },
+    });
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+
+    fireEvent.change(titleInput, { target: { value: "Старый черновик A" } });
+    fireEvent.blur(titleInput, { relatedTarget: screen.getByTestId("kanban-modal-due") });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+
+    fireEvent.click(screen.getByTestId("kanban-details-close"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-details")).toBeNull();
+    });
+
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const newTitleInput = await screen.findByTestId("kanban-title-input");
+
+    fireEvent.change(newTitleInput, { target: { value: "Новый черновик A" } });
+    fireEvent.blur(newTitleInput, { relatedTarget: screen.getByTestId("kanban-modal-due") });
+
+    // Новая inline-сессия той же задачи не должна ждать Promise старой.
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(2);
+    });
+    expect(inputOf(oldInput ?? {})).toMatchObject({
+      id: "a",
+      expectedVersion: 1,
+      title: "Старый черновик A",
+    });
+    expect(inputOf(updateCalls()[1]?.input ?? {})).toEqual({
+      id: "a",
+      expectedVersion: 1,
+      title: "Новый черновик A",
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-modal-title")).toHaveTextContent("Новый черновик A");
+    });
+
+    await act(async () => {
+      releaseOld?.();
+      await Promise.resolve();
+    });
+
+    // Поздний конфликт старой сессии не показывается и не трогает новую.
+    expect(updateCalls()).toHaveLength(2);
+    expect(screen.getByTestId("kanban-modal-title")).toHaveTextContent("Новый черновик A");
+    expect(screen.getByTestId("kanban-modal")).toHaveAttribute("data-task-version", "2");
+    expect(screen.queryByTestId("kanban-inline-stale")).toBeNull();
+    expect(screen.queryByTestId("task-details-error")).toBeNull();
+  });
+
+  it("priority-only retry после возврата title к исходному не отправляет title", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { title: "Задача A", status: "todo" })],
+    };
+    let attempts = 0;
+    const operations = createOperations(board, {
+      "kanbaner.tasks.task.update": (input) => {
+        attempts += 1;
+
+        if (attempts === 1) {
+          return fail("INTERNAL", "Сбой сохранения");
+        }
+
+        const values = inputOf(input);
+        const task = getTask(board, "a") as Task;
+        const updated: Task = {
+          ...task,
+          ...(typeof values.title === "string" ? { title: values.title } : {}),
+          ...(typeof values.priority === "string"
+            ? { priority: values.priority as Task["priority"] }
+            : {}),
+          version: task.version + 1,
+        };
+
+        board.tasks = board.tasks.map((candidate) =>
+          candidate.id === updated.id ? updated : candidate,
+        );
+
+        return ok({ task: updated, resource: {}, eventId: "event" });
+      },
+    });
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+    const priority = screen.getByTestId("kanban-modal-priority");
+
+    fireEvent.change(titleInput, { target: { value: "Черновик приоритета" } });
+    priority.focus();
+    fireEvent.pointerDown(priority);
+    fireEvent.blur(titleInput, { relatedTarget: priority });
+    fireEvent.change(priority, { target: { value: "high" } });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+    expect(inputOf(updateCalls()[0]?.input ?? {})).toMatchObject({
+      title: "Черновик приоритета",
+      priority: "high",
+    });
+
+    // Пользователь вернул текст к исходному, но приоритет остаётся выбором.
+    fireEvent.change(screen.getByTestId("kanban-title-input"), {
+      target: { value: "Задача A" },
+    });
+    fireEvent.keyDown(screen.getByTestId("kanban-title-input"), { key: "Enter" });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(2);
+    });
+    // Strict partial: неизменённый title не отправляется.
+    expect(inputOf(updateCalls()[1]?.input ?? {})).toEqual({
+      id: "a",
+      expectedVersion: 1,
+      priority: "high",
+    });
+    expect(board.tasks.find((task) => task.id === "a")).toMatchObject({
+      title: "Задача A",
+      priority: "high",
+    });
+  });
+
+  it("priority-only retry после возврата description к исходному не отправляет описание", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [
+        makeTask("a", {
+          title: "Задача A",
+          descriptionMarkdown: "Исходное описание",
+          status: "todo",
+        }),
+      ],
+    };
+    let attempts = 0;
+    const operations = createOperations(board, {
+      "kanbaner.tasks.task.update": (input) => {
+        attempts += 1;
+
+        if (attempts === 1) {
+          return fail("INTERNAL", "Сбой сохранения");
+        }
+
+        const values = inputOf(input);
+        const task = getTask(board, "a") as Task;
+        const updated: Task = {
+          ...task,
+          ...(typeof values.descriptionMarkdown === "string"
+            ? { descriptionMarkdown: values.descriptionMarkdown }
+            : {}),
+          ...(typeof values.priority === "string"
+            ? { priority: values.priority as Task["priority"] }
+            : {}),
+          version: task.version + 1,
+        };
+
+        board.tasks = board.tasks.map((candidate) =>
+          candidate.id === updated.id ? updated : candidate,
+        );
+
+        return ok({ task: updated, resource: {}, eventId: "event" });
+      },
+    });
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-description"));
+
+    const descriptionInput = await screen.findByTestId("kanban-description-input");
+    const priority = screen.getByTestId("kanban-modal-priority");
+
+    fireEvent.change(descriptionInput, { target: { value: "Черновик описания" } });
+    priority.focus();
+    fireEvent.pointerDown(priority);
+    fireEvent.blur(descriptionInput, { relatedTarget: priority });
+    fireEvent.change(priority, { target: { value: "low" } });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+
+    fireEvent.change(screen.getByTestId("kanban-description-input"), {
+      target: { value: "Исходное описание" },
+    });
+    fireEvent.keyDown(screen.getByTestId("kanban-description-input"), {
+      key: "Enter",
+      ctrlKey: true,
+    });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(2);
+    });
+    expect(inputOf(updateCalls()[1]?.input ?? {})).toEqual({
+      id: "a",
+      expectedVersion: 1,
+      priority: "low",
+    });
+    expect(board.tasks.find((task) => task.id === "a")).toMatchObject({
+      descriptionMarkdown: "Исходное описание",
+      priority: "low",
+    });
+  });
+
   it("не уходит на родителя при невалидном inline title", async () => {
     setDesktopViewport(true);
     const board: FakeBoard = {

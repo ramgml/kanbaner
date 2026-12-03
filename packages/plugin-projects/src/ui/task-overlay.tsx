@@ -560,6 +560,9 @@ export function TaskOverlay({
     activeOperationRef.current = null;
     busyRef.current = false;
     pendingEditRef.current = null;
+    // Pending inline-save принадлежит прежней сессии. Новая карточка (или
+    // повторное открытие той же) не должна получать чужой Promise и ждать его.
+    inlineSavePromiseRef.current = null;
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setBusy(false);
     setInlineSession(null);
@@ -572,6 +575,9 @@ export function TaskOverlay({
 
   const closeNow = useCallback((): void => {
     pendingEditRef.current = null;
+    // Закрытие завершает inline-сессию: поздний ответ не должен становиться
+    // single-flight для следующей карточки.
+    inlineSavePromiseRef.current = null;
     setCloseConfirm(false);
     setInlineSession(null);
     setInlineError(null);
@@ -836,6 +842,9 @@ export function TaskOverlay({
       session.priorityDraft !== null && session.priorityDraft !== currentTask.priority
         ? session.priorityDraft
         : null;
+    // Strict partial: неизменённое текстовое поле не попадает в команду даже
+    // при retry одного приоритета после возврата текста к initial.
+    const patch: Pick<TaskUpdateInput, "title" | "descriptionMarkdown"> = {};
     let input: TaskUpdateInput | null = null;
 
     if (session.field === "title") {
@@ -846,17 +855,15 @@ export function TaskOverlay({
         return false;
       }
 
-      if (title !== session.initial || priority !== null) {
-        // Строго partial-команда: только изменённое поле, id и зафиксированная
-        // при открытии редактора версия. Остальные поля не отправляются.
-        input = { id: session.taskId, expectedVersion: session.expectedVersion, title };
+      if (title !== session.initial) {
+        patch.title = title;
       }
-    } else if (session.draft !== session.initial || priority !== null) {
-      input = {
-        id: session.taskId,
-        expectedVersion: session.expectedVersion,
-        descriptionMarkdown: session.draft,
-      };
+    } else if (session.draft !== session.initial) {
+      patch.descriptionMarkdown = session.draft;
+    }
+
+    if (Object.keys(patch).length > 0 || priority !== null) {
+      input = { id: session.taskId, expectedVersion: session.expectedVersion, ...patch };
     }
 
     if (input === null) {
