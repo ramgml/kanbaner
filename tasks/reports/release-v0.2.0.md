@@ -118,6 +118,13 @@ marker hits. Runtime smoke расположен в
 - SHA-256:
   **`fada3ed7fb9b742e02a6088237c785c32ad74f419e9ea3b848e7730777671990`**.
   Оба assets скачаны после публикации; checksum скачанного архива совпал.
+- Локальный production-сервер переключён на чистый `main` worktree
+  `.worktrees/main-release-v0.2.0`. Перед переключением online backup текущего
+  provider создан через test hook: **1896448 bytes / 463 pages**, `integrity:
+ok`, независимый `integrity_check` успешен. После запуска health сообщает
+  `started=true`, `safeMode=false`; Chromium подтвердил plugin manager с
+  версией `0.2.0` для projects/notes без page errors. Worktree сохранён как
+  runtime каталог запущенного сервера.
 
 ## Известные ограничения
 
