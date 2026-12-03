@@ -13,10 +13,11 @@ import {
   ListTree,
   MoreHorizontal,
   MoveRight,
+  Trash2,
 } from "lucide-react";
 
 import type { Task, TaskColumn, TaskPriority } from "@kanbaner/plugin-tasks/contract";
-import { taskPriorityLabel } from "@kanbaner/task-ui";
+import { taskPriorityLabel, useCardDisplay } from "@kanbaner/task-ui";
 
 import { CardDescriptionTooltip } from "./card-description-tooltip.tsx";
 import { computeMenuPosition, type MenuPosition } from "./card-menu.ts";
@@ -133,6 +134,8 @@ export interface KanbanCardProps {
   readonly onOpen: (task: Task) => void;
   readonly onMoveTo: (task: Task, columnId: string) => void;
   readonly onReorder: (task: Task, kind: KanbanReorderKind) => void;
+  /** Открывает подтверждение удаления; команду выполняет kanban-view. */
+  readonly onDelete: (task: Task) => void;
   readonly onDragStart: (task: Task, event: ReactPointerEvent<HTMLElement>) => void;
   /**
    * Поглощает click, если перед ним карточку перетащили.
@@ -151,10 +154,11 @@ export interface KanbanCardProps {
  * Заголовок — главный элемент. Теги ограничены двумя видимыми + `+N`, срок
  * получает семантический тон (просрочено/сегодня/завтра/дата) и текстовое
  * описание, а pending/conflict занимают строку только пока актуальны.
- * В верхней строке слева находится чекбокс массового выбора, справа — меню.
- * Перетаскивание доступно за любую неинтерактивную область карточки и за
- * заголовок; меню «Переместить в…» и кнопки порядка остаются
- * альтернативой для клавиатуры и мобильного.
+ * В заголовке карточки справа сверху находится меню, непосредственно под ним —
+ * чекбокс массового выбора. Заголовок идёт inline-потоком и обтекает эту
+ * правую колонку, занимая всю ширину ниже неё. Перетаскивание доступно за
+ * любую неинтерактивную область карточки и за заголовок; меню «Переместить
+ * в…» и кнопки порядка остаются альтернативой для клавиатуры и мобильного.
  */
 export function KanbanCard({
   task,
@@ -173,6 +177,7 @@ export function KanbanCard({
   onOpen,
   onMoveTo,
   onReorder,
+  onDelete,
   onDragStart,
   shouldSuppressClick,
   onCardPointerDown,
@@ -180,6 +185,7 @@ export function KanbanCard({
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPosition, setMenuPosition] = useState<MenuPosition | null>(null);
   const [descriptionTooltipOpen, setDescriptionTooltipOpen] = useState(false);
+  const cardDisplay = useCardDisplay();
   const cardRef = useRef<HTMLElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -640,6 +646,23 @@ export function KanbanCard({
         >
           <ArrowDownToLine aria-hidden="true" className="size-3.5 shrink-0" />В конец
         </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          tabIndex={-1}
+          data-testid={`kanban-delete-${task.id}`}
+          disabled={pending}
+          onClick={() => {
+            closeMenu(true);
+            onDelete(task);
+          }}
+          className="inline-flex min-h-10 items-center gap-1.5 rounded px-2 text-left text-xs text-destructive hover:bg-destructive/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive xl:min-h-7"
+          style={{ ...actionButtonStyle, color: "var(--destructive)" }}
+        >
+          <Trash2 aria-hidden="true" className="size-3.5 shrink-0" />
+          Удалить
+        </button>
       </div>,
       document.body,
     );
@@ -687,76 +710,104 @@ export function KanbanCard({
         userSelect: "none",
       }}
     >
-      <div className="flex items-center justify-between gap-1">
-        <label
-          data-testid={`kanban-bulk-check-target-${task.id}`}
-          className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-accent"
-          title="Выбрать задачу"
+      <div
+        data-testid={`kanban-card-header-${task.id}`}
+        className="flow-root"
+        style={{ display: "flow-root" }}
+      >
+        <div
+          data-testid={`kanban-card-controls-${task.id}`}
+          className="relative z-10 float-right ml-2 flex flex-col items-end"
         >
-          <input
-            type="checkbox"
-            data-testid={`kanban-bulk-check-${task.id}`}
-            aria-label={`Выбрать задачу ${task.title}`}
-            checked={bulkSelected}
-            disabled={bulkDisabled}
-            onChange={(event) => {
-              onBulkToggle?.(task, event.target.checked);
-            }}
-            onClick={(event) => {
-              // Клик по выбору не открывает карточку и не начинает drag.
-              event.stopPropagation();
-            }}
-            className="size-4 cursor-pointer accent-[var(--primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed"
-          />
-        </label>
+          <button
+            ref={triggerRef}
+            type="button"
+            data-testid={`kanban-menu-${task.id}`}
+            data-card-menu
+            aria-label={`Действия карточки ${task.title}`}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            aria-controls={menuOpen ? menuId : undefined}
+            title="Действия карточки"
+            onClick={() => {
+              hideDescriptionTooltip();
 
-        <button
-          ref={triggerRef}
-          type="button"
-          data-testid={`kanban-menu-${task.id}`}
-          data-card-menu
-          aria-label={`Действия карточки ${task.title}`}
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          aria-controls={menuOpen ? menuId : undefined}
-          title="Действия карточки"
-          onClick={() => {
-            hideDescriptionTooltip();
+              if (menuOpen) {
+                closeMenu(true);
+              } else {
+                focusFirstMenuRef.current = true;
+                setMenuPosition(null);
+                setMenuOpen(true);
+              }
+            }}
+            className="flex min-h-10 min-w-10 shrink-0 items-center justify-center rounded-md text-sm text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <MoreHorizontal aria-hidden="true" className="size-4" />
+          </button>
 
-            if (menuOpen) {
-              closeMenu(true);
-            } else {
-              focusFirstMenuRef.current = true;
-              setMenuPosition(null);
-              setMenuOpen(true);
+          <label
+            data-testid={`kanban-bulk-check-target-${task.id}`}
+            className="flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-accent"
+            title="Выбрать задачу"
+          >
+            <input
+              type="checkbox"
+              data-testid={`kanban-bulk-check-${task.id}`}
+              aria-label={`Выбрать задачу ${task.title}`}
+              checked={bulkSelected}
+              disabled={bulkDisabled}
+              onChange={(event) => {
+                onBulkToggle?.(task, event.target.checked);
+              }}
+              onClick={(event) => {
+                // Клик по выбору не открывает карточку и не начинает drag.
+                event.stopPropagation();
+              }}
+              className="size-5 cursor-pointer accent-[var(--primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed"
+            />
+          </label>
+        </div>
+
+        <span
+          role="button"
+          tabIndex={0}
+          aria-label={`Открыть карточку задачи ${task.title}`}
+          aria-describedby={
+            descriptionTooltipOpen ? `kanban-card-description-${task.id}` : undefined
+          }
+          data-testid={`kanban-open-${task.id}`}
+          data-card-drag-allow
+          onFocus={(event) => {
+            if (event.currentTarget.matches(":focus-visible")) {
+              showDescriptionTooltip(false);
             }
           }}
-          className="flex min-h-10 min-w-10 shrink-0 items-center justify-center rounded-md text-sm text-muted-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring xl:min-h-7 xl:min-w-7"
-        >
-          <MoreHorizontal aria-hidden="true" className="size-4" />
-        </button>
-      </div>
+          onBlur={scheduleDescriptionTooltipHide}
+          onClick={() => {
+            hideDescriptionTooltip();
+            onOpen(task);
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" && event.key !== " " && event.key !== "Spacebar") {
+              return;
+            }
 
-      <button
-        type="button"
-        aria-label={`Открыть карточку задачи ${task.title}`}
-        aria-describedby={descriptionTooltipOpen ? `kanban-card-description-${task.id}` : undefined}
-        data-testid={`kanban-open-${task.id}`}
-        data-card-drag-allow
-        onFocus={(event) => {
-          if (event.currentTarget.matches(":focus-visible")) {
-            showDescriptionTooltip(false);
-          }
-        }}
-        onBlur={scheduleDescriptionTooltipHide}
-        onClick={() => {
-          hideDescriptionTooltip();
-          onOpen(task);
-        }}
-        className="flex min-h-10 w-full min-w-0 items-center rounded-sm text-left text-sm leading-snug font-semibold break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 xl:min-h-7"
-      >
-        {task.title}
-      </button>
+            // Space не должен прокручивать доску, а autofocus/repeat не
+            // превращается в повторное открытие.
+            event.preventDefault();
+
+            if (event.repeat) {
+              return;
+            }
+
+            hideDescriptionTooltip();
+            onOpen(task);
+          }}
+          className="block min-h-10 min-w-0 cursor-pointer rounded-sm py-2.5 text-sm leading-5 font-semibold break-words focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+        >
+          {task.title}
+        </span>
+      </div>
 
       {visibleTags.length === 0 ? null : (
         <ul aria-label="Теги" className="flex flex-wrap items-center gap-1">
@@ -779,35 +830,46 @@ export function KanbanCard({
         </ul>
       )}
 
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-        <span
-          data-testid={`kanban-priority-${task.id}`}
-          data-priority={task.priority}
-          className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-semibold ${priorityAccent.badgeClassName}`}
+      {cardDisplay.priority || cardDisplay.due || cardDisplay.subtasks ? (
+        <div
+          data-testid={`kanban-card-metadata-${task.id}`}
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
         >
-          <Flag aria-hidden="true" className={`size-3 ${priorityAccent.iconClassName}`} />
-          {taskPriorityLabel(task.priority)}
-        </span>
+          {cardDisplay.priority ? (
+            <span
+              data-testid={`kanban-priority-${task.id}`}
+              data-priority={task.priority}
+              className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-semibold ${priorityAccent.badgeClassName}`}
+            >
+              <Flag aria-hidden="true" className={`size-3 ${priorityAccent.iconClassName}`} />
+              {taskPriorityLabel(task.priority)}
+            </span>
+          ) : null}
 
-        <span
-          data-testid={`kanban-due-${task.id}`}
-          aria-label={due.ariaLabel}
-          title={due.title}
-          className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium"
-          style={{ background: dueStyle.background, color: dueStyle.color }}
-        >
-          <CalendarDays aria-hidden="true" className="size-3" />
-          {due.label}
-        </span>
+          {cardDisplay.due ? (
+            <span
+              data-testid={`kanban-due-${task.id}`}
+              aria-label={due.ariaLabel}
+              title={due.title}
+              className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium"
+              style={{ background: dueStyle.background, color: dueStyle.color }}
+            >
+              <CalendarDays aria-hidden="true" className="size-3" />
+              {due.label}
+            </span>
+          ) : null}
 
-        <span
-          data-testid={`kanban-subtasks-${task.id}`}
-          className="inline-flex items-center gap-1 whitespace-nowrap"
-        >
-          <ListTree aria-hidden="true" className="size-3" />
-          Подзадачи: {subtaskCount ?? "—"}
-        </span>
-      </div>
+          {cardDisplay.subtasks ? (
+            <span
+              data-testid={`kanban-subtasks-${task.id}`}
+              className="inline-flex items-center gap-1 whitespace-nowrap"
+            >
+              <ListTree aria-hidden="true" className="size-3" />
+              Подзадачи: {subtaskCount ?? "—"}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       {pending || conflict ? (
         <div className="flex flex-wrap items-center gap-1">

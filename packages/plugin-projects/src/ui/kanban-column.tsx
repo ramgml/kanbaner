@@ -193,6 +193,7 @@ export function KanbanColumn({
       data-kanban-column={slug}
       data-kanban-column-id={column.id}
       data-column-slug={slug}
+      tabIndex={-1}
       aria-labelledby={`kanban-column-title-${slug}`}
       aria-busy={pending}
       className={`flex max-h-full min-h-0 w-[85vw] max-w-[272px] shrink-0 snap-start flex-col gap-2 rounded-xl border p-2.5 transition-colors md:w-[288px] md:min-w-[288px] md:max-w-[288px] md:flex-[0_0_288px] ${surface.columnClassName}`}
@@ -290,6 +291,7 @@ export function KanbanColumn({
             <h2
               id={`kanban-column-title-${slug}`}
               data-testid={`kanban-column-title-${slug}`}
+              tabIndex={-1}
               className="min-w-0 flex-1 truncate text-sm font-semibold tracking-tight"
               title={column.title}
             >
