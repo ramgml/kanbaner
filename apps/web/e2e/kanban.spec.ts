@@ -5190,23 +5190,40 @@ test.describe("канбан в production shell", () => {
       expect(menuBox.y).toBeCloseTo(cardBox.y + 11, 0);
       expect(menuBox.x + menuBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 13);
 
-      // Чекбокс живёт в footer: справа, ниже заголовка и метаданных, не
-      // перекрывая контент absolute-наездом.
+      // Metadata и галочка живут в одном footer: общий vertical center,
+      // metadata слева, target справа, без наезда на заголовок.
       const footerBox = await page.getByTestId(`kanban-card-footer-${taskId}`).boundingBox();
       const metadataBox = await page.getByTestId(`kanban-card-metadata-${taskId}`).boundingBox();
 
       expect(footerBox).not.toBeNull();
       expect(metadataBox).not.toBeNull();
+
+      if (footerBox === null || metadataBox === null) {
+        return;
+      }
+
+      // Metadata вложены в footer, а не отдельной строкой над ним.
+      await expect(
+        page
+          .getByTestId(`kanban-card-footer-${taskId}`)
+          .locator(`[data-testid="kanban-card-metadata-${taskId}"]`),
+      ).toHaveCount(1);
       expect(targetBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 1);
-      expect(footerBox?.y ?? 0).toBeGreaterThanOrEqual(
-        (metadataBox?.y ?? 0) + (metadataBox?.height ?? 0) - 1,
+      expect(footerBox.height).toBe(40);
+      expect(
+        Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
+      ).toBeLessThanOrEqual(1);
+      expect(metadataBox.y).toBeGreaterThanOrEqual(footerBox.y - 1);
+      expect(metadataBox.y + metadataBox.height).toBeLessThanOrEqual(
+        footerBox.y + footerBox.height + 1,
       );
-      expect(targetBox.y).toBeGreaterThanOrEqual((footerBox?.y ?? 0) - 1);
+      expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(targetBox.x + 1);
+      expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(cardBox.x + cardBox.width);
       expect(targetBox.x + targetBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 13);
-      expect(targetBox.y + targetBox.height).toBeLessThanOrEqual(cardBox.y + cardBox.height - 8);
-      expect(targetBox.y).toBeGreaterThanOrEqual(
-        (metadataBox?.y ?? 0) + (metadataBox?.height ?? 0) - 1,
+      expect(targetBox.y + targetBox.height).toBeLessThanOrEqual(
+        footerBox.y + footerBox.height + 1,
       );
+      expect(targetBox.y + targetBox.height).toBeLessThanOrEqual(cardBox.y + cardBox.height - 8);
 
       // Первая строка заканчивается перед float-меню, а строки НИЖЕ меню
       // действительно занимают освободившуюся ширину: это доказывает
@@ -6448,19 +6465,42 @@ test.describe("канбан в production shell", () => {
 
       const titleBox = await page.getByTestId(`kanban-open-${taskId}`).boundingBox();
       const menuBox = await page.getByTestId(`kanban-menu-${taskId}`).boundingBox();
+      const metadataBox = await page.getByTestId(`kanban-card-metadata-${taskId}`).boundingBox();
+      const footerBox = await page.getByTestId(`kanban-card-footer-${taskId}`).boundingBox();
       const cardBox = await card.boundingBox();
 
       expect(checkboxTargetBox).not.toBeNull();
       expect(titleBox).not.toBeNull();
       expect(menuBox).not.toBeNull();
+      expect(metadataBox).not.toBeNull();
+      expect(footerBox).not.toBeNull();
       expect(cardBox).not.toBeNull();
 
-      if (checkboxTargetBox !== null && titleBox !== null && menuBox !== null && cardBox !== null) {
+      if (
+        checkboxTargetBox !== null &&
+        titleBox !== null &&
+        menuBox !== null &&
+        metadataBox !== null &&
+        footerBox !== null &&
+        cardBox !== null
+      ) {
         expect(menuBox.x + menuBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 13);
-        // Footer прижат к правому нижнему краю и не перекрывает заголовок.
+        // Metadata и target — общий ряд, прижатый к правому нижнему краю.
+        expect(footerBox.height).toBe(40);
+        expect(
+          Math.abs(
+            metadataBox.y +
+              metadataBox.height / 2 -
+              (checkboxTargetBox.y + checkboxTargetBox.height / 2),
+          ),
+        ).toBeLessThanOrEqual(1);
+        expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(checkboxTargetBox.x + 1);
         expect(checkboxTargetBox.x + checkboxTargetBox.width).toBeGreaterThanOrEqual(
           cardBox.x + cardBox.width - 13,
         );
+        expect(
+          footerBox.y + footerBox.height - (checkboxTargetBox.y + checkboxTargetBox.height),
+        ).toBeLessThanOrEqual(1);
         expect(checkboxTargetBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 1);
         expect(titleBox.y).toBeCloseTo(menuBox.y, 0);
 

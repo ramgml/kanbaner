@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { expect, test, type Page } from "@playwright/test";
 
+import { expectModalQuickSaveSettled } from "./modal.ts";
 import { E2E_PLUGIN_DIRS } from "./test-environment.ts";
 
 /**
@@ -271,6 +272,16 @@ test.describe("настройки отображения карточек про
     await expect(page.getByTestId("kanban-columns")).toBeVisible();
   }
 
+  async function setTaskDue(page: Page, taskId: string, value: string): Promise<void> {
+    await page.getByTestId(`kanban-open-${taskId}`).click();
+    await expect(page.getByTestId("kanban-details")).toBeVisible();
+    await page.getByTestId("kanban-modal-due").fill(value);
+    await page.getByTestId("kanban-modal-due-save").click();
+    await expectModalQuickSaveSettled(page, "kanban-modal-due", "kanban-modal-due-save");
+    await page.getByTestId("kanban-details-close").click();
+    await expect(page.getByTestId("kanban-details")).toHaveCount(0);
+  }
+
   async function openProjectSettings(page: Page): Promise<void> {
     await page.getByTestId("project-settings-button").click();
     await expect(page.getByTestId("project-settings-dialog")).toBeVisible();
@@ -280,6 +291,17 @@ test.describe("настройки отображения карточек про
   async function closeProjectSettings(page: Page): Promise<void> {
     await page.getByTestId("project-settings-close").click();
     await expect(page.getByTestId("project-settings-dialog")).toHaveCount(0);
+  }
+
+  async function expectNoHorizontalOverflow(page: Page): Promise<void> {
+    const metrics = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      bodyScrollWidth: document.body.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+
+    expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.innerWidth + 1);
+    expect(metrics.bodyScrollWidth).toBeLessThanOrEqual(metrics.innerWidth + 1);
   }
 
   function displaySwitch(page: Page, key: string) {
@@ -331,7 +353,9 @@ test.describe("настройки отображения карточек про
     const metadata = page.getByTestId(`kanban-card-metadata-${taskId}`);
 
     await expect(priority).toBeVisible();
-    await expect(due).toBeVisible();
+    // Задача создана без срока: иконки срока и заглушки «Срок не задан» нет.
+    await expect(due).toHaveCount(0);
+    await expect(card).not.toContainText("Срок не задан");
     await expect(subtasks).toBeVisible();
     await expect(metadata).toBeVisible();
 
@@ -339,11 +363,10 @@ test.describe("настройки отображения карточек про
     await expect(priority).toHaveAttribute("role", "img");
     await expect(priority).toHaveAttribute("aria-label", /^Приоритет: /u);
     await expect(priority).toHaveAttribute("title", /^Приоритет: /u);
-    await expect(due).toHaveAttribute("aria-label", /^Срок/u);
     await expect(subtasks).toHaveAttribute("aria-label", /^Подзадачи: /u);
     await expect(metadata).toHaveText("");
 
-    // Галочка — обычный footer, а не absolute-наезд на контент.
+    // Галочка и metadata — один общий нижний ряд, а не две строки.
     const footer = page.getByTestId(`kanban-card-footer-${taskId}`);
     const target = page.getByTestId(`kanban-bulk-check-target-${taskId}`);
     const input = page.getByTestId(`kanban-bulk-check-${taskId}`);
@@ -351,6 +374,11 @@ test.describe("настройки отображения карточек про
     await expect(footer).toBeVisible();
     await expect(input).toBeVisible();
     await expect(input).not.toBeChecked();
+    // Metadata вложены в footer, а не лежат отдельным блоком над ним.
+    await expect(footer.locator(`[data-testid="kanban-card-metadata-${taskId}"]`)).toHaveCount(1);
+    await expect(footer.locator(`[data-testid="kanban-bulk-check-target-${taskId}"]`)).toHaveCount(
+      1,
+    );
 
     const cardBox = await card.boundingBox();
     const footerBox = await footer.boundingBox();
@@ -366,25 +394,46 @@ test.describe("настройки отображения карточек про
     expect(metadataBox).not.toBeNull();
     expect(titleBox).not.toBeNull();
 
-    // 40 px target и 20 px checkbox.
-    expect(targetBox?.width ?? 0).toBeGreaterThanOrEqual(40);
-    expect(targetBox?.height ?? 0).toBeGreaterThanOrEqual(40);
-    expect(inputBox?.width ?? 0).toBeCloseTo(20, 0);
-    expect(inputBox?.height ?? 0).toBeCloseTo(20, 0);
+    if (
+      cardBox === null ||
+      footerBox === null ||
+      targetBox === null ||
+      inputBox === null ||
+      metadataBox === null ||
+      titleBox === null
+    ) {
+      return;
+    }
 
-    // Нижняя правая граница карточки, без перекрытия метаданных и заголовка.
+    // 40 px target и 20 px checkbox.
+    expect(targetBox.width).toBeGreaterThanOrEqual(40);
+    expect(targetBox.height).toBeGreaterThanOrEqual(40);
+    expect(inputBox.width).toBeCloseTo(20, 0);
+    expect(inputBox.height).toBeCloseTo(20, 0);
+
+    // Один ряд: metadata слева, target справа, vertical centers совпадают.
     expect(
-      (cardBox?.x ?? 0) + (cardBox?.width ?? 0) - ((targetBox?.x ?? 0) + (targetBox?.width ?? 0)),
-    ).toBeLessThanOrEqual(12);
-    expect(
-      (cardBox?.y ?? 0) + (cardBox?.height ?? 0) - ((targetBox?.y ?? 0) + (targetBox?.height ?? 0)),
-    ).toBeLessThanOrEqual(12);
-    expect(footerBox?.y ?? 0).toBeGreaterThanOrEqual(
-      (metadataBox?.y ?? 0) + (metadataBox?.height ?? 0) - 1,
+      Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
+    ).toBeLessThanOrEqual(1);
+    // Высота ряда определяется 40 px target, а не суммой двух строк.
+    expect(footerBox.height).toBe(40);
+    expect(metadataBox.x).toBeGreaterThanOrEqual(cardBox.x);
+    expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(targetBox.x + 1);
+    expect(targetBox.x + targetBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 12);
+    expect(footerBox.x + footerBox.width - (targetBox.x + targetBox.width)).toBeLessThanOrEqual(1);
+    expect(metadataBox.y).toBeGreaterThanOrEqual(footerBox.y - 1);
+    expect(metadataBox.y + metadataBox.height).toBeLessThanOrEqual(
+      footerBox.y + footerBox.height + 1,
     );
-    expect(footerBox?.y ?? 0).toBeGreaterThanOrEqual(
-      (titleBox?.y ?? 0) + (titleBox?.height ?? 0) - 1,
-    );
+    expect(targetBox.y).toBeGreaterThanOrEqual(footerBox.y - 1);
+    expect(targetBox.y + targetBox.height).toBeLessThanOrEqual(footerBox.y + footerBox.height + 1);
+
+    // Ряд прижат к нижней границе карточки и не наезжает на заголовок.
+    expect(cardBox.y + cardBox.height - (footerBox.y + footerBox.height)).toBeLessThanOrEqual(12);
+    expect(metadataBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 1);
+    expect(targetBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 1);
+
+    await expectNoHorizontalOverflow(page);
 
     // Меню из ровно трёх пунктов в заданном порядке, destructive последним.
     // Проверяем карточку, у которой доступны оба reorder-пункта.
@@ -438,21 +487,113 @@ test.describe("настройки отображения карточек про
     const cardBox = await page.getByTestId(`kanban-card-${taskId}`).boundingBox();
     const targetBox = await page.getByTestId(`kanban-bulk-check-target-${taskId}`).boundingBox();
     const metadataBox = await page.getByTestId(`kanban-card-metadata-${taskId}`).boundingBox();
+    const footerBox = await page.getByTestId(`kanban-card-footer-${taskId}`).boundingBox();
+    const inputBox = await page.getByTestId(`kanban-bulk-check-${taskId}`).boundingBox();
+    const titleBox = await page.getByTestId(`kanban-open-${taskId}`).boundingBox();
 
     expect(cardBox).not.toBeNull();
     expect(targetBox).not.toBeNull();
     expect(metadataBox).not.toBeNull();
-    expect(targetBox?.width ?? 0).toBeGreaterThanOrEqual(40);
-    expect(targetBox?.height ?? 0).toBeGreaterThanOrEqual(40);
+    expect(footerBox).not.toBeNull();
+    expect(inputBox).not.toBeNull();
+    expect(titleBox).not.toBeNull();
+
+    if (
+      cardBox === null ||
+      targetBox === null ||
+      metadataBox === null ||
+      footerBox === null ||
+      inputBox === null ||
+      titleBox === null
+    ) {
+      return;
+    }
+
+    // 40 px target и 20 px checkbox.
+    expect(targetBox.width).toBeGreaterThanOrEqual(40);
+    expect(targetBox.height).toBeGreaterThanOrEqual(40);
+    expect(inputBox.width).toBeCloseTo(20, 0);
+    expect(inputBox.height).toBeCloseTo(20, 0);
+
+    // Общий ряд: metadata слева, target справа, центры совпадают.
     expect(
-      (cardBox?.x ?? 0) + (cardBox?.width ?? 0) - ((targetBox?.x ?? 0) + (targetBox?.width ?? 0)),
-    ).toBeLessThanOrEqual(12);
-    expect(
-      (cardBox?.y ?? 0) + (cardBox?.height ?? 0) - ((targetBox?.y ?? 0) + (targetBox?.height ?? 0)),
-    ).toBeLessThanOrEqual(12);
-    expect(targetBox?.y ?? 0).toBeGreaterThanOrEqual(
-      (metadataBox?.y ?? 0) + (metadataBox?.height ?? 0) - 1,
+      Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
+    ).toBeLessThanOrEqual(1);
+    expect(footerBox.height).toBe(40);
+    expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(targetBox.x + 1);
+    expect(footerBox.x + footerBox.width - (targetBox.x + targetBox.width)).toBeLessThanOrEqual(1);
+    expect(metadataBox.y + metadataBox.height).toBeLessThanOrEqual(
+      footerBox.y + footerBox.height + 1,
     );
+    expect(cardBox.x + cardBox.width - (targetBox.x + targetBox.width)).toBeLessThanOrEqual(12);
+    expect(cardBox.y + cardBox.height - (footerBox.y + footerBox.height)).toBeLessThanOrEqual(12);
+    expect(metadataBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 1);
+
+    await expectNoHorizontalOverflow(page);
+  });
+
+  test("показывает бейдж срока только при заданной дате и скрывает настройкой due", async ({
+    page,
+  }) => {
+    const projectTitle = uniqueTitle("Проект срока карточки");
+    const undatedTitle = uniqueTitle("Карточка без срока");
+    const datedTitle = uniqueTitle("Карточка со сроком");
+    const projectId = await createProject(page, projectTitle);
+    const undatedId = await createTask(page, undatedTitle);
+    const datedId = await createTask(page, datedTitle);
+
+    await openKanban(page, projectId, projectTitle);
+
+    // Без даты: нет иконки и нет заглушки «Срок не задан».
+    await expect(page.getByTestId(`kanban-due-${undatedId}`)).toHaveCount(0);
+    await expect(page.getByTestId(`kanban-card-${undatedId}`)).not.toContainText("Срок не задан");
+    await expect(page.getByTestId(`kanban-card-metadata-${undatedId}`)).toBeVisible();
+
+    // Срок ставим через публичный UI модалки карточки.
+    await setTaskDue(page, datedId, "2030-01-10");
+
+    const datedDue = page.getByTestId(`kanban-due-${datedId}`);
+
+    await expect(datedDue).toBeVisible();
+    await expect(datedDue).toHaveAttribute("aria-label", "Срок 10.01.2030");
+    await expect(datedDue).toHaveText("");
+
+    // С видимой иконкой срока metadata и checkbox остаются одним рядом.
+    const footer = page.getByTestId(`kanban-card-footer-${datedId}`);
+    const metadata = page.getByTestId(`kanban-card-metadata-${datedId}`);
+    const target = page.getByTestId(`kanban-bulk-check-target-${datedId}`);
+
+    await expect(footer.locator(`[data-testid="kanban-card-metadata-${datedId}"]`)).toHaveCount(1);
+
+    const footerBox = await footer.boundingBox();
+    const metadataBox = await metadata.boundingBox();
+    const targetBox = await target.boundingBox();
+
+    expect(footerBox).not.toBeNull();
+    expect(metadataBox).not.toBeNull();
+    expect(targetBox).not.toBeNull();
+
+    if (footerBox === null || metadataBox === null || targetBox === null) {
+      return;
+    }
+
+    expect(footerBox.height).toBe(40);
+    expect(
+      Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
+    ).toBeLessThanOrEqual(1);
+    expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(targetBox.x + 1);
+
+    // Выключение due скрывает только иконку срока, остальные metadata живы.
+    await openProjectSettings(page);
+    await toggleDisplay(page, "due");
+    await expectDisplay(page, "due", false);
+    await closeProjectSettings(page);
+
+    await expect(datedDue).toHaveCount(0);
+    await expect(page.getByTestId(`kanban-priority-${datedId}`)).toBeVisible();
+    await expect(page.getByTestId(`kanban-subtasks-${datedId}`)).toBeVisible();
+    await expect(page.getByTestId(`kanban-card-footer-${datedId}`)).toBeVisible();
+    await expectNoHorizontalOverflow(page);
   });
 
   test("настройки независимы по проектам и переживают reload без смешивания A → B → A", async ({
@@ -464,6 +605,8 @@ test.describe("настройки отображения карточек про
     const firstTaskId = await createTask(page, firstTaskTitle);
 
     await openKanban(page, firstProjectId, firstProjectTitle);
+    // Реальная дата, чтобы due=true было видно на карточке.
+    await setTaskDue(page, firstTaskId, "2030-01-05");
     await openProjectSettings(page);
     await expectDisplay(page, "priority", true);
     await expectDisplay(page, "due", true);
@@ -488,6 +631,7 @@ test.describe("настройки отображения карточек про
     const secondTaskId = await createTask(page, secondTaskTitle);
 
     await openKanban(page, secondProjectId, secondProjectTitle);
+    await setTaskDue(page, secondTaskId, "2030-02-06");
     await openProjectSettings(page);
     // Второй проект не получил настройки первого.
     await expectDisplay(page, "priority", true);
@@ -534,8 +678,17 @@ test.describe("настройки отображения карточек про
     });
 
     await openKanban(page, projectId, projectTitle);
+
+    // Legacy включает due, но иконка появляется только при реальной дате:
+    // срок задаём через публичный UI модалки карточки.
+    await setTaskDue(page, taskId, "2030-02-03");
+
     await expect(page.getByTestId(`kanban-priority-${taskId}`)).toHaveCount(0);
     await expect(page.getByTestId(`kanban-due-${taskId}`)).toBeVisible();
+    await expect(page.getByTestId(`kanban-due-${taskId}`)).toHaveAttribute(
+      "aria-label",
+      "Срок 03.02.2030",
+    );
 
     await openProjectSettings(page);
     await expectDisplay(page, "priority", false);
@@ -583,8 +736,10 @@ test.describe("настройки отображения карточек про
     await expectDisplay(page, "showCheckbox", false);
     await closeProjectSettings(page);
 
-    await expect(page.getByTestId(`kanban-card-footer-${taskId}`)).toHaveCount(0);
+    await expect(page.getByTestId(`kanban-bulk-check-target-${taskId}`)).toHaveCount(0);
     await expect(checkbox).toHaveCount(0);
+    // Metadata остаются в общем footer, исчезает только hit target.
+    await expect(page.getByTestId(`kanban-card-metadata-${taskId}`)).toBeVisible();
     await expect(page.getByTestId("kanban-bulk-bar")).toHaveCount(0);
 
     // Повторное включение начинает выбор с нуля.
@@ -600,6 +755,140 @@ test.describe("настройки отображения карточек про
     await checkbox.click();
     await expect(checkbox).toBeChecked();
     await expect(page.getByTestId("kanban-bulk-count")).toHaveText("Выбрано 1");
+  });
+
+  test("все комбинации видимости дают один нижний ряд без пустой высоты", async ({ page }) => {
+    const projectTitle = uniqueTitle("Проект комбинаций полей");
+    const taskTitle = uniqueTitle("Карточка комбинаций");
+    const projectId = await createProject(page, projectTitle);
+    const taskId = await createTask(page, taskTitle);
+
+    await openKanban(page, projectId, projectTitle);
+
+    const card = page.getByTestId(`kanban-card-${taskId}`);
+    const footer = page.getByTestId(`kanban-card-footer-${taskId}`);
+    const metadata = page.getByTestId(`kanban-card-metadata-${taskId}`);
+    const target = page.getByTestId(`kanban-bulk-check-target-${taskId}`);
+    const input = page.getByTestId(`kanban-bulk-check-${taskId}`);
+    const metadataInFooter = footer.locator(`[data-testid="kanban-card-metadata-${taskId}"]`);
+
+    // 1) Metadata + checkbox: общий footer, metadata слева, галочка справа.
+    await expect(footer).toBeVisible();
+    await expect(metadata).toBeVisible();
+    await expect(target).toBeVisible();
+    await expect(metadataInFooter).toHaveCount(1);
+
+    const cardWithCheckboxBox = await card.boundingBox();
+    const footerWithCheckboxBox = await footer.boundingBox();
+    const metadataBox = await metadata.boundingBox();
+    const targetBox = await target.boundingBox();
+
+    expect(cardWithCheckboxBox).not.toBeNull();
+    expect(footerWithCheckboxBox).not.toBeNull();
+    expect(metadataBox).not.toBeNull();
+    expect(targetBox).not.toBeNull();
+
+    if (
+      cardWithCheckboxBox === null ||
+      footerWithCheckboxBox === null ||
+      metadataBox === null ||
+      targetBox === null
+    ) {
+      return;
+    }
+
+    expect(footerWithCheckboxBox.height).toBe(40);
+    expect(
+      Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
+    ).toBeLessThanOrEqual(1);
+    expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(targetBox.x + 1);
+    expect(
+      footerWithCheckboxBox.x + footerWithCheckboxBox.width - (targetBox.x + targetBox.width),
+    ).toBeLessThanOrEqual(1);
+
+    // 2) Metadata visible, checkbox hidden: остаётся только metadata-ряд.
+    await openProjectSettings(page);
+    await toggleDisplay(page, "showCheckbox");
+    await expectDisplay(page, "showCheckbox", false);
+    await closeProjectSettings(page);
+
+    await expect(input).toHaveCount(0);
+    await expect(target).toHaveCount(0);
+    await expect(metadata).toBeVisible();
+    await expect(metadataInFooter).toHaveCount(1);
+    await expect(footer).toBeVisible();
+
+    const footerWithoutCheckboxBox = await footer.boundingBox();
+
+    expect(footerWithoutCheckboxBox).not.toBeNull();
+
+    if (footerWithoutCheckboxBox === null) {
+      return;
+    }
+
+    // 24 px metadata без зарезервированного места под 40 px галочку.
+    expect(footerWithoutCheckboxBox.height).toBe(24);
+    await expectNoHorizontalOverflow(page);
+
+    // 3) Metadata hidden, checkbox visible: галочка одна у правой границы.
+    await openProjectSettings(page);
+    await toggleDisplay(page, "priority");
+    await toggleDisplay(page, "due");
+    await toggleDisplay(page, "subtasks");
+    await toggleDisplay(page, "showCheckbox");
+    await expectDisplay(page, "showCheckbox", true);
+    await closeProjectSettings(page);
+
+    await expect(metadata).toHaveCount(0);
+    await expect(metadataInFooter).toHaveCount(0);
+    await expect(input).toBeVisible();
+    await expect(footer.locator(`[data-testid="kanban-bulk-check-${taskId}"]`)).toHaveCount(1);
+
+    const cardOnlyCheckboxBox = await card.boundingBox();
+    const footerOnlyCheckboxBox = await footer.boundingBox();
+    const onlyTargetBox = await target.boundingBox();
+
+    expect(cardOnlyCheckboxBox).not.toBeNull();
+    expect(footerOnlyCheckboxBox).not.toBeNull();
+    expect(onlyTargetBox).not.toBeNull();
+
+    if (cardOnlyCheckboxBox === null || footerOnlyCheckboxBox === null || onlyTargetBox === null) {
+      return;
+    }
+
+    expect(footerOnlyCheckboxBox.height).toBe(40);
+    expect(
+      footerOnlyCheckboxBox.x +
+        footerOnlyCheckboxBox.width -
+        (onlyTargetBox.x + onlyTargetBox.width),
+    ).toBeLessThanOrEqual(1);
+    // Высота карточки та же, что с metadata: metadata не добавляют строку.
+    expect(Math.abs(cardOnlyCheckboxBox.height - cardWithCheckboxBox.height)).toBeLessThanOrEqual(
+      1,
+    );
+    await expectNoHorizontalOverflow(page);
+
+    // 4) Всё скрыто: footer отсутствует и не оставляет пустой высоты.
+    await openProjectSettings(page);
+    await toggleDisplay(page, "showCheckbox");
+    await expectDisplay(page, "showCheckbox", false);
+    await closeProjectSettings(page);
+
+    await expect(footer).toHaveCount(0);
+    await expect(metadata).toHaveCount(0);
+    await expect(input).toHaveCount(0);
+    await expect(target).toHaveCount(0);
+
+    const cardWithoutFooterBox = await card.boundingBox();
+
+    expect(cardWithoutFooterBox).not.toBeNull();
+
+    if (cardWithoutFooterBox === null) {
+      return;
+    }
+
+    expect(cardOnlyCheckboxBox.height - cardWithoutFooterBox.height).toBeGreaterThanOrEqual(40);
+    await expectNoHorizontalOverflow(page);
   });
 
   test("другая вкладка меняет настройки проекта, а legacy-событие не переопределяет override", async ({
@@ -636,7 +925,8 @@ test.describe("настройки отображения карточек про
 
     await page.waitForTimeout(200);
     await expect(page.getByTestId(`kanban-priority-${taskId}`)).toHaveCount(0);
-    await expect(page.getByTestId(`kanban-due-${taskId}`)).toBeVisible();
+    // Legacy игнорируется: project record оставляет subtasks включёнными.
+    await expect(page.getByTestId(`kanban-subtasks-${taskId}`)).toBeVisible();
 
     // Возврат значения через настройки проекта снова синхронизирует вкладки.
     await openProjectSettings(second);
