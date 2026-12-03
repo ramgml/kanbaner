@@ -36,9 +36,19 @@ catalog активных chat-моделей, streaming, полный built-in t
   подтверждён за ограниченное число коротких проверок, NDJSON завершается
   безопасной ошибкой без upstream-текста.
 - Чужой `session.inbox.cancelled` игнорируется даже после delivered; собственная
-  отмена завершает поток. После admission `session.inbox.cancel` и
-  `session.interrupt` вызываются только при abort сигнала; сбой SSE/iterator не
-  прерывает execution, а сначала пытается canonical resolve.
+  отмена завершает поток. После получения валидного prompt выполнением владеет
+  процессный TurnRunner: browser disconnect, закрытие панели и reload только
+  отсоединяют NDJSON-подписчика и не abort-ят execution. Явный Stop вызывает
+  same-origin `POST /api/opencode/session/{sessionID}/cancel` со stable `turnID`;
+  только этот execution abort инициирует admission-aware `session.inbox.cancel` и
+  `session.interrupt`. Сбой SSE/iterator без abort не прерывает execution, а
+  сначала пытается canonical resolve.
+- Панель сохраняет активные `{sessionID, turnID, admittedTurnID, startedAt}` в
+  `sessionStorage["kanbaner.opencode.activeTurn.v1"]` без текста prompt и вложений.
+  После reload текущей вкладки она восстанавливает ход через существующий status
+  GET с single-flight capped-backoff polling, применяет canonical terminal outcome
+  и не отправляет prompt повторно. Live delta за время отсутствия страницы не
+  воспроизводятся; итог приходит из canonical history.
 - Перед canonical lookup gateway выпускает служебный `finalizing`, который
   NDJSON transport передаёт клиенту без terminal-семантики. UI показывает
   стадии `connecting/running/finalizing/done/cancelled/error`; terminal-статус

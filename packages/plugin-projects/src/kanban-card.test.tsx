@@ -1,9 +1,10 @@
 import "@testing-library/jest-dom/vitest";
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Task, TaskColumn } from "@kanbaner/plugin-tasks/contract";
+import { CARD_DISPLAY_DEFAULT, setCardDisplay } from "@kanbaner/task-ui";
 
 import { KanbanCard } from "./ui/kanban-card.tsx";
 
@@ -68,11 +69,17 @@ function renderCard(task: Task, overrides: Partial<Parameters<typeof KanbanCard>
       onOpen={vi.fn()}
       onMoveTo={vi.fn()}
       onReorder={vi.fn()}
+      onDelete={vi.fn()}
       onDragStart={vi.fn()}
       {...overrides}
     />,
   );
 }
+
+beforeEach(() => {
+  window.localStorage.clear();
+  setCardDisplay(CARD_DISPLAY_DEFAULT);
+});
 
 afterEach(() => {
   cleanup();
@@ -92,19 +99,50 @@ describe("KanbanCard", () => {
     expect(within(card).getByLabelText("Ещё тегов: 2")).toHaveTextContent("+2");
   });
 
-  it("показывает меню над заголовком во всю ширину без отдельной drag-ручки", () => {
+  it("размещает меню и чекбокс справа сверху, заголовок обтекает их", () => {
     renderCard(makeTask());
 
     const menu = screen.getByTestId("kanban-menu-task-1");
     const title = screen.getByTestId("kanban-open-task-1");
-    const checkbox = screen.getByRole("checkbox", { name: "Выбрать задачу Компактная карточка" });
+    const controls = screen.getByTestId("kanban-card-controls-task-1");
+    const header = screen.getByTestId("kanban-card-header-task-1");
+    const checkboxTarget = screen.getByTestId("kanban-bulk-check-target-task-1");
 
     expect(screen.queryByTestId("kanban-drag-task-1")).toBeNull();
-    expect(menu.parentElement?.nextElementSibling).toBe(title);
-    expect(menu.parentElement?.firstElementChild).toContainElement(checkbox);
-    expect(menu.parentElement?.lastElementChild).toBe(menu);
-    expect(title).toHaveClass("w-full");
+    expect(header).toContainElement(controls);
+    expect(header).toContainElement(title);
+    expect(controls).toContainElement(menu);
+    expect(controls).toContainElement(checkboxTarget);
+    expect(controls.firstElementChild).toBe(menu);
+    expect(controls.lastElementChild).toBe(checkboxTarget);
+    expect(header.style.display).toBe("flow-root");
+    expect(controls).toHaveClass("float-right");
+    expect(controls).toHaveClass("relative");
+    expect(controls).toHaveClass("z-10");
+    expect(title.tagName).toBe("SPAN");
+    expect(title).toHaveClass("block");
+    expect(title).toHaveClass("min-h-10");
+    expect(title).toHaveAttribute("role", "button");
     expect(title).toHaveAttribute("data-card-drag-allow", "true");
+  });
+
+  it("открывает карточку с клавиатуры по Enter и Space без прокрутки", () => {
+    const onOpen = vi.fn();
+
+    renderCard(makeTask(), { onOpen });
+
+    const title = screen.getByTestId("kanban-open-task-1");
+
+    title.focus();
+    fireEvent.keyDown(title, { key: "Enter" });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+
+    // Возврат false означает, что Space не прокручивает доску.
+    expect(fireEvent.keyDown(title, { key: " " })).toBe(false);
+    expect(onOpen).toHaveBeenCalledTimes(2);
+
+    fireEvent.keyDown(title, { key: "Enter", repeat: true });
+    expect(onOpen).toHaveBeenCalledTimes(2);
   });
 
   it("даёт доступный чекбокс выбора, который не открывает карточку и не начинает drag", () => {
@@ -125,8 +163,8 @@ describe("KanbanCard", () => {
     const hitTarget = screen.getByTestId("kanban-bulk-check-target-task-1");
 
     expect(checkbox).toBeChecked();
-    expect(checkbox).toHaveClass("size-4");
-    expect(hitTarget).toHaveClass("size-5");
+    expect(checkbox).toHaveClass("size-5");
+    expect(hitTarget).toHaveClass("size-10");
 
     fireEvent.pointerDown(checkbox, { clientX: 10, clientY: 10 });
     fireEvent.pointerMove(window, { clientX: 80, clientY: 80 });
@@ -162,6 +200,7 @@ describe("KanbanCard", () => {
         onOpen={vi.fn()}
         onMoveTo={vi.fn()}
         onReorder={vi.fn()}
+        onDelete={vi.fn()}
         onDragStart={vi.fn()}
       />,
     );
@@ -182,6 +221,7 @@ describe("KanbanCard", () => {
         onOpen={vi.fn()}
         onMoveTo={vi.fn()}
         onReorder={vi.fn()}
+        onDelete={vi.fn()}
         onDragStart={vi.fn()}
       />,
     );
@@ -202,6 +242,7 @@ describe("KanbanCard", () => {
         onOpen={vi.fn()}
         onMoveTo={vi.fn()}
         onReorder={vi.fn()}
+        onDelete={vi.fn()}
         onDragStart={vi.fn()}
       />,
     );
@@ -240,6 +281,7 @@ describe("KanbanCard", () => {
         onOpen={vi.fn()}
         onMoveTo={vi.fn()}
         onReorder={vi.fn()}
+        onDelete={vi.fn()}
         onDragStart={vi.fn()}
       />,
     );
@@ -271,6 +313,32 @@ describe("KanbanCard", () => {
 
     expect(trigger).toHaveAttribute("aria-expanded", "true");
     expect(up).toBeDisabled();
+  });
+
+  it("помещает destructive «Удалить» последним пунктом меню и вызывает onDelete", () => {
+    const onDelete = vi.fn();
+
+    renderCard(makeTask(), { onDelete });
+
+    const trigger = screen.getByTestId("kanban-menu-task-1");
+
+    fireEvent.click(trigger);
+
+    const menu = screen.getByTestId("kanban-card-menu-task-1");
+    const items = within(menu).getAllByRole("menuitem");
+    const deleteItem = within(menu).getByRole("menuitem", { name: "Удалить" });
+
+    expect(items.at(-1)).toBe(deleteItem);
+    expect(deleteItem).toHaveClass("text-destructive");
+    expect(within(deleteItem).getByText("Удалить")).toBeInTheDocument();
+    expect(deleteItem.querySelector("svg")).not.toBeNull();
+
+    fireEvent.click(deleteItem);
+
+    expect(onDelete).toHaveBeenCalledTimes(1);
+    expect(onDelete).toHaveBeenCalledWith(expect.objectContaining({ id: "task-1" }));
+    expect(screen.queryByTestId("kanban-card-menu-task-1")).toBeNull();
+    expect(trigger).toHaveFocus();
   });
 
   it("рендерит меню порталом, не меняя состав карточки", () => {
@@ -308,7 +376,7 @@ describe("KanbanCard", () => {
     expect(within(menu).getByRole("menuitem", { name: "Выше" })).toHaveFocus();
 
     fireEvent.keyDown(menu, { key: "End" });
-    expect(within(menu).getByRole("menuitem", { name: "В конец" })).toHaveFocus();
+    expect(within(menu).getByRole("menuitem", { name: "Удалить" })).toHaveFocus();
 
     fireEvent.keyDown(menu, { key: "Home" });
     expect(within(menu).getByRole("menuitem", { name: "Переместить в Готово" })).toHaveFocus();
@@ -359,6 +427,7 @@ describe("KanbanCard", () => {
           onOpen={vi.fn()}
           onMoveTo={vi.fn()}
           onReorder={vi.fn()}
+          onDelete={vi.fn()}
           onDragStart={vi.fn()}
         />
         <KanbanCard
@@ -375,6 +444,7 @@ describe("KanbanCard", () => {
           onOpen={vi.fn()}
           onMoveTo={vi.fn()}
           onReorder={vi.fn()}
+          onDelete={vi.fn()}
           onDragStart={vi.fn()}
         />
       </>,
@@ -638,6 +708,47 @@ describe("KanbanCard", () => {
     expect(screen.queryByTestId("kanban-card-description-task-1")).toBeNull();
   });
 
+  it("скрывает поля карточки по общим настройкам и не оставляет пустую обёртку", () => {
+    renderCard(makeTask({ dueAt: "2020-01-01T00:00:00.000Z" }));
+
+    expect(screen.getByTestId("kanban-card-metadata-task-1")).toBeInTheDocument();
+    expect(screen.getByTestId("kanban-priority-task-1")).toBeInTheDocument();
+    expect(screen.getByTestId("kanban-due-task-1")).toBeInTheDocument();
+    expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
+
+    act(() => {
+      setCardDisplay({ priority: false, due: true, subtasks: true });
+    });
+
+    expect(screen.queryByTestId("kanban-priority-task-1")).toBeNull();
+    expect(screen.getByTestId("kanban-due-task-1")).toBeInTheDocument();
+    expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
+    expect(screen.getByTestId("kanban-card-metadata-task-1")).toBeInTheDocument();
+
+    act(() => {
+      setCardDisplay({ priority: false, due: false, subtasks: false });
+    });
+
+    expect(screen.queryByTestId("kanban-card-metadata-task-1")).toBeNull();
+    expect(screen.queryByTestId("kanban-priority-task-1")).toBeNull();
+    expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
+    expect(screen.queryByTestId("kanban-subtasks-task-1")).toBeNull();
+
+    // Цветная полоса приоритета остаётся частью карточки, скрывается только поле.
+    const card = screen.getByTestId("kanban-card-task-1");
+
+    expect(card.style.borderLeftWidth).toBe("3px");
+    expect(card.style.borderLeftColor).not.toBe("");
+
+    act(() => {
+      setCardDisplay({ priority: true, due: false, subtasks: true });
+    });
+
+    expect(screen.getByTestId("kanban-priority-task-1")).toBeInTheDocument();
+    expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
+    expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
+  });
+
   it("показывает приоритет левой полосой и флажком, не заливая карточку", () => {
     const accents = {
       high: { badge: "bg-destructive/15", icon: "text-destructive", stripe: "var(--destructive)" },
@@ -694,6 +805,7 @@ describe("KanbanCard", () => {
         onOpen={onOpen}
         onMoveTo={vi.fn()}
         onReorder={vi.fn()}
+        onDelete={vi.fn()}
         onDragStart={vi.fn()}
         shouldSuppressClick={() => suppress}
       />,

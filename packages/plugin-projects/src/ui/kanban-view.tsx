@@ -18,6 +18,7 @@ import {
   type Task,
   type TaskColumn,
   type TaskCreateInput,
+  type TaskDeleteOutput,
   type TaskListInput,
   type TaskListOutput,
   type TaskMoveManyOutput,
@@ -56,6 +57,7 @@ import {
   restoreColumnOrder,
   syncColumns,
   visibleMoveIntent,
+  type KanbanColumnData,
   type KanbanColumns,
   type MoveIntent,
   type Placement,
@@ -104,11 +106,179 @@ const TOUCH_SCROLL_TOLERANCE = 10;
 /** Окно подавления click после завершённого drag. */
 const CLICK_SUPPRESSION_MS = 400;
 
+interface CardDeleteFocusInfo {
+  readonly taskId: string;
+  readonly neighborTaskId: string | null;
+  readonly columnId: string | null;
+}
+
+function findCardElement(taskId: string): HTMLElement | null {
+  for (const element of document.querySelectorAll<HTMLElement>("[data-card-id]")) {
+    if (element.dataset.cardId === taskId) {
+      return element;
+    }
+  }
+
+  return null;
+}
+
+function findColumnElement(columnId: string): HTMLElement | null {
+  for (const element of document.querySelectorAll<HTMLElement>("[data-kanban-column-id]")) {
+    if (element.getAttribute("data-kanban-column-id") === columnId) {
+      return element;
+    }
+  }
+
+  return null;
+}
+
+/** Запоминает соседа и колонку до удаления, пока DOM ещё содержит карточку. */
+function captureCardDeleteFocus(taskId: string): CardDeleteFocusInfo {
+  const card = findCardElement(taskId);
+
+  if (card === null) {
+    return { taskId, neighborTaskId: null, columnId: null };
+  }
+
+  const column = card.closest<HTMLElement>("[data-kanban-column-id]");
+  const list = card.closest("ol");
+  const cards = [...(list?.querySelectorAll<HTMLElement>("[data-card-id]") ?? [])];
+  const index = cards.findIndex((element) => element.dataset.cardId === taskId);
+  const neighbor = index < 0 ? undefined : (cards[index + 1] ?? cards[index - 1]);
+
+  return {
+    taskId,
+    neighborTaskId: neighbor?.dataset.cardId ?? null,
+    columnId: column?.getAttribute("data-kanban-column-id") ?? null,
+  };
+}
+
+/** Цель пригодна для программного фокуса: в документе и не отключена. */
+function isFocusableTarget(element: HTMLElement | null): element is HTMLElement {
+  return (
+    element !== null &&
+    element.isConnected &&
+    !element.hasAttribute("disabled") &&
+    element.getAttribute("aria-disabled") !== "true" &&
+    element.getAttribute("aria-hidden") !== "true" &&
+    !element.hidden &&
+    element.closest("[hidden]") === null &&
+    element.closest("[inert]") === null
+  );
+}
+
+/** Пробует сфокусировать цель; false означает переход к следующему fallback. */
+function focusTarget(element: HTMLElement | null): boolean {
+  if (!isFocusableTarget(element)) {
+    return false;
+  }
+
+  element.focus();
+
+  return document.activeElement === element;
+}
+
+/**
+ * Возвращает фокус после удаления: на саму карточку, если серверная перечитка
+ * не успела её убрать, затем на соседа, точный quick-add/composer, колонку,
+ * заголовок или видимое уведомление. Каждый шаг проверяет фактический фокус,
+ * поэтому исчезнувшая или скрытая цель не обрывает цепочку.
+ */
+function focusAfterCardDelete(info: CardDeleteFocusInfo): void {
+  const currentCard = findCardElement(info.taskId);
+
+  if (
+    focusTarget(currentCard?.querySelector<HTMLElement>('[data-testid^="kanban-menu-"]') ?? null)
+  ) {
+    return;
+  }
+
+  if (info.neighborTaskId !== null) {
+    const neighbor = findCardElement(info.neighborTaskId);
+
+    if (
+      focusTarget(neighbor?.querySelector<HTMLElement>('[data-testid^="kanban-open-"]') ?? null)
+    ) {
+      return;
+    }
+  }
+
+  const column = info.columnId === null ? null : findColumnElement(info.columnId);
+
+  if (column !== null) {
+    const input = column.querySelector<HTMLInputElement>(
+      '[data-testid^="kanban-quick-add-"][data-testid$="-input"]',
+    );
+
+    if (focusTarget(input)) {
+      return;
+    }
+
+    const slug = column.dataset.columnSlug ?? "";
+    const opener =
+      slug.length === 0
+        ? null
+        : column.querySelector<HTMLElement>(`button[data-testid="kanban-quick-add-${slug}"]`);
+
+    if (focusTarget(opener)) {
+      return;
+    }
+
+    if (focusTarget(column.querySelector<HTMLElement>('[data-testid^="kanban-column-title-"]'))) {
+      return;
+    }
+
+    if (focusTarget(column)) {
+      return;
+    }
+  }
+
+  if (
+    focusTarget(
+      document.querySelector<HTMLElement>('[data-testid="kanban-card-delete-refresh-error"]'),
+    )
+  ) {
+    return;
+  }
+
+  if (focusTarget(document.querySelector<HTMLElement>('[data-testid="kanban-error"]'))) {
+    return;
+  }
+
+  if (focusTarget(document.querySelector<HTMLElement>('[data-testid="kanban-column-notice"]'))) {
+    return;
+  }
+
+  focusTarget(document.querySelector<HTMLElement>('[data-testid="kanban-create-task"]'));
+}
+
+/** Удалённые IDs из ответа `task.delete`, включая каскад подзадач. */
+function deletedTaskIds(data: TaskDeleteOutput | null, fallbackId: string): Set<string> {
+  const ids = new Set<string>([fallbackId]);
+
+  if (typeof data === "object" && data !== null && "deletedTasks" in data) {
+    for (const descriptor of data.deletedTasks) {
+      ids.add(descriptor.id);
+    }
+  }
+
+  return ids;
+}
+
 const COLUMN_VERSION_CONFLICT_MESSAGE =
   "Колонка уже изменена в другом месте. Доска перечитана — проверьте порядок и повторите действие.";
 
 /** Результат перечитки доски для операций, которым важна свежесть версий. */
-type ReloadOutcome = "applied" | "failed" | "superseded";
+export type ReloadOutcome = "applied" | "failed" | "superseded";
+
+/**
+ * Свежая версия есть только после полностью применённой перечитки.
+ * `failed` и защитный `superseded` не дают права повторять команду со старой
+ * версией, даже если частично обновлённые колонки уже отрисованы.
+ */
+export function isFreshReloadOutcome(outcome: ReloadOutcome): boolean {
+  return outcome === "applied";
+}
 
 interface ColumnPage {
   readonly items: readonly Task[];
@@ -374,6 +544,11 @@ export function KanbanView({
   const [conflicts, setConflicts] = useState<ReadonlySet<string>>(() => new Set());
   const [subtaskCounts, setSubtaskCounts] = useState<Readonly<Record<string, number | null>>>({});
   const [error, setError] = useState<string | null>(null);
+  /**
+   * Ошибка «после удаления доска не перечитана» живёт отдельно от общей
+   * `error`: успешный retry не должен стирать ошибку другой операции.
+   */
+  const [cardDeleteRefreshError, setCardDeleteRefreshError] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragPreview, setDragPreview] = useState<DragPreview | null>(null);
   const [dragOver, setDragOver] = useState<DropTarget | null>(null);
@@ -416,6 +591,10 @@ export function KanbanView({
   const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
   const [bulkNeedsRefresh, setBulkNeedsRefresh] = useState(false);
   const bulkBusy = bulkPending !== null;
+
+  const [cardDeleteTarget, setCardDeleteTarget] = useState<Task | null>(null);
+  const [cardDeleteError, setCardDeleteError] = useState<string | null>(null);
+  const [cardDeleteSubmitting, setCardDeleteSubmitting] = useState(false);
 
   const columnsScrollRef = useRef<HTMLDivElement>(null);
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -464,6 +643,17 @@ export function KanbanView({
   /** После неудачной перечитки повтор запрещён до успешного reload. */
   const bulkNeedsRefreshRef = useRef(false);
   const bulkFilterTagRef = useRef(filterKeyFor("", query.tag, query.q));
+  const cardDeleteGuardRef = useRef(false);
+  /** Монотонный токен: поздний finally старого проекта не снимает новый pending. */
+  const cardDeleteRequestRef = useRef(0);
+  const cardDeleteFocusRef = useRef<CardDeleteFocusInfo | null>(null);
+  /**
+   * Блокировка удаления хранится по `projectId`: возврат в проект
+   * восстанавливает её, пока именно этот проект не перечитан полностью.
+   * Отсутствие записи — повторное удаление разрешено. Смена проекта и
+   * generation не очищают чужие записи.
+   */
+  const cardDeleteRefreshErrorsRef = useRef<Map<string, string>>(new Map());
 
   effectiveProjectIdRef.current = effectiveProjectId;
 
@@ -997,6 +1187,17 @@ export function KanbanView({
         setBulkDeleteError(null);
       }
 
+      // Ошибка удаления снимается только фактической успешной перечиткой и
+      // только своя: applied reload проекта снимает его запись, а общая
+      // `error` другой операции остаётся нетронутой.
+      if (refreshComplete && cardDeleteRefreshErrorsRef.current.has(filters.projectId)) {
+        cardDeleteRefreshErrorsRef.current.delete(filters.projectId);
+
+        if (effectiveProjectIdRef.current === filters.projectId) {
+          setCardDeleteRefreshError(null);
+        }
+      }
+
       return refreshComplete ? "applied" : "failed";
     };
 
@@ -1125,6 +1326,13 @@ export function KanbanView({
     setDeleteCount(null);
     setDeleteCountError(null);
     deleteCountRequestRef.current += 1;
+    cardDeleteRequestRef.current += 1;
+    cardDeleteGuardRef.current = false;
+    cardDeleteFocusRef.current = null;
+    setCardDeleteRefreshError(cardDeleteRefreshErrorsRef.current.get(effectiveProjectId) ?? null);
+    setCardDeleteTarget(null);
+    setCardDeleteError(null);
+    setCardDeleteSubmitting(false);
     setColumnNotice(null);
     setFormMode(null);
     setFormError(null);
@@ -1150,6 +1358,9 @@ export function KanbanView({
       bulkRequestRef.current += 1;
       bulkNeedsRefreshRef.current = false;
       bulkSelectionRef.current = new Map();
+      cardDeleteRequestRef.current += 1;
+      cardDeleteGuardRef.current = false;
+      cardDeleteFocusRef.current = null;
     },
     [],
   );
@@ -1589,6 +1800,247 @@ export function KanbanView({
     setBulkDeleteOpen(false);
     setBulkDeleteError(null);
   };
+
+  const removeCardsFromBulkSelection = (taskIds: ReadonlySet<string>): void => {
+    const current = bulkSelectionRef.current;
+    const next = new Map(current);
+
+    for (const taskId of taskIds) {
+      next.delete(taskId);
+    }
+
+    if (next.size === current.size) {
+      return;
+    }
+
+    bulkSelectionRef.current = next;
+    setBulkSelection(next);
+
+    if (next.size === 0) {
+      bulkNeedsRefreshRef.current = false;
+      setBulkNeedsRefresh(false);
+      setBulkError(null);
+      setBulkDeleteOpen(false);
+      setBulkDeleteError(null);
+    }
+  };
+
+  /**
+   * Локально убирает подтверждённо удалённые задачи из уже отрисованных
+   * колонок, если серверная перечитка не удалась. Иначе stale-карточка снова
+   * предложила бы удалить уже удалённый ID.
+   */
+  const removeTasksFromColumns = (taskIds: ReadonlySet<string>): void => {
+    if (taskIds.size === 0) {
+      return;
+    }
+
+    setColumns((current) => {
+      let changed = false;
+      const byId: Record<string, KanbanColumnData> = {};
+
+      // Идём по фактическим данным колонок, а не только по order: stale-копия
+      // может остаться в byId даже при временно рассинхронизированном порядке.
+      for (const [columnId, data] of Object.entries(current.byId)) {
+        const items = data.items.filter((task) => !taskIds.has(task.id));
+
+        if (items.length === data.items.length) {
+          byId[columnId] = data;
+
+          continue;
+        }
+
+        const removed = data.items.length - items.length;
+
+        changed = true;
+        byId[columnId] = {
+          ...data,
+          items,
+          total: Math.max(0, data.total - removed),
+          nextOffset: data.nextOffset === null ? null : Math.max(0, data.nextOffset - removed),
+        };
+      }
+
+      return changed ? { order: current.order, byId } : current;
+    });
+  };
+
+  const setCardDeleteRefreshBlocked = (projectId: string, message: string | null): void => {
+    if (message === null) {
+      cardDeleteRefreshErrorsRef.current.delete(projectId);
+    } else {
+      cardDeleteRefreshErrorsRef.current.set(projectId, message);
+    }
+
+    if (effectiveProjectIdRef.current === projectId) {
+      setCardDeleteRefreshError(message);
+    }
+  };
+
+  const openCardDelete = (task: Task): void => {
+    if (cardDeleteRefreshErrorsRef.current.has(effectiveProjectIdRef.current)) {
+      focusTarget(
+        document.querySelector<HTMLElement>('[data-testid="kanban-card-delete-refresh-error"]'),
+      );
+
+      return;
+    }
+
+    if (
+      cardDeleteGuardRef.current ||
+      pendingRef.current.has(task.id) ||
+      task.projectId !== effectiveProjectIdRef.current
+    ) {
+      return;
+    }
+
+    setCardDeleteTarget(task);
+    setCardDeleteError(null);
+    setColumnNotice(null);
+  };
+
+  const cancelCardDelete = (): void => {
+    if (cardDeleteGuardRef.current) {
+      return;
+    }
+
+    cardDeleteFocusRef.current = null;
+    setCardDeleteTarget(null);
+    setCardDeleteError(null);
+  };
+
+  const confirmCardDelete = async (): Promise<void> => {
+    const task = cardDeleteTarget;
+
+    if (
+      task === null ||
+      cardDeleteGuardRef.current ||
+      cardDeleteSubmitting ||
+      cardDeleteRefreshErrorsRef.current.has(task.projectId)
+    ) {
+      return;
+    }
+
+    const context = operationContext();
+
+    if (task.projectId !== context.projectId || pendingRef.current.has(task.id)) {
+      return;
+    }
+
+    cardDeleteGuardRef.current = true;
+    const request = cardDeleteRequestRef.current + 1;
+
+    cardDeleteRequestRef.current = request;
+    setCardDeleteSubmitting(true);
+    setCardDeleteError(null);
+    setColumnNotice(null);
+
+    const focusInfo = captureCardDeleteFocus(task.id);
+
+    try {
+      const data = await invokeJson<TaskDeleteOutput>(invoke, TASKS_COMMAND_IDS.taskDelete, {
+        id: task.id,
+        expectedVersion: task.version,
+        confirm: true,
+      } as unknown as JsonValue);
+
+      if (!isOperationCurrent(context)) {
+        return;
+      }
+
+      const deletedIds = deletedTaskIds(data, task.id);
+
+      removeCardsFromBulkSelection(deletedIds);
+
+      for (const deletedId of deletedIds) {
+        visibilityRef.current.delete(deletedId);
+      }
+
+      const refreshed = await reloadBoard();
+
+      if (!isOperationCurrent(context)) {
+        return;
+      }
+
+      cardDeleteFocusRef.current = focusInfo;
+      setCardDeleteTarget(null);
+
+      if (isFreshReloadOutcome(refreshed)) {
+        setColumnNotice(`Задача «${task.title}» удалена`);
+        bumpKanbanRevision();
+      } else {
+        // Команда прошла, но свежей доски нет: stale-копии уже удалённых
+        // задач убираются локально, а массовые действия требуют успешного
+        // refresh. `superseded` тоже не даёт права на повтор со старой
+        // версией, поэтому успешное сообщение не показывается.
+        removeTasksFromColumns(deletedIds);
+
+        if (bulkSelectionRef.current.size > 0) {
+          bulkNeedsRefreshRef.current = true;
+          setBulkNeedsRefresh(true);
+        }
+
+        setCardDeleteRefreshBlocked(
+          context.projectId,
+          `Задача «${task.title}» удалена, но доску не удалось обновить. Перечитайте доску перед следующими действиями.`,
+        );
+      }
+    } catch (commandError) {
+      if (!isOperationCurrent(context)) {
+        return;
+      }
+
+      if (isVersionConflict(commandError)) {
+        const refreshed = await reloadBoard();
+
+        if (!isOperationCurrent(context)) {
+          return;
+        }
+
+        // Задача осталась: безопаснее закрыть диалог и показать актуальную
+        // доску, чем повторять команду со старой версией. Сохранённый
+        // focusInfo нужен, потому что opener мог исчезнуть после перечитки.
+        cardDeleteFocusRef.current = focusInfo;
+        setCardDeleteTarget(null);
+
+        if (!isFreshReloadOutcome(refreshed)) {
+          setColumnNotice(null);
+          setCardDeleteRefreshBlocked(
+            context.projectId,
+            "Задача уже изменена в другом месте, но обновить доску не удалось. Перечитайте доску и повторите удаление.",
+          );
+        } else {
+          setColumnNotice(
+            "Задача уже изменена в другом месте. Доска перечитана — откройте меню и повторите удаление.",
+          );
+        }
+      } else {
+        setCardDeleteError(errorMessage(commandError));
+      }
+    } finally {
+      if (cardDeleteRequestRef.current === request) {
+        cardDeleteGuardRef.current = false;
+        setCardDeleteSubmitting(false);
+      }
+    }
+  };
+
+  // Фокус возвращается после commit-а, когда удалённая карточка уже исчезла
+  // из DOM; возврат на несуществующий opener не оставляет фокус в body.
+  useEffect(() => {
+    if (cardDeleteTarget !== null) {
+      return;
+    }
+
+    const info = cardDeleteFocusRef.current;
+
+    if (info === null) {
+      return;
+    }
+
+    cardDeleteFocusRef.current = null;
+    focusAfterCardDelete(info);
+  }, [cardDeleteTarget]);
 
   /**
    * Единая точка применения результата перечитки для массовых операций.
@@ -3076,6 +3528,7 @@ export function KanbanView({
         <p
           data-testid="kanban-column-notice"
           role="status"
+          tabIndex={-1}
           className="m-0 rounded-lg border border-border bg-background/70 px-2.5 py-2 text-xs text-muted-foreground"
         >
           {columnNotice}
@@ -3086,9 +3539,21 @@ export function KanbanView({
         <div
           role="alert"
           data-testid="kanban-error"
+          tabIndex={-1}
           className="rounded-lg border border-destructive bg-destructive/5 px-2.5 py-2 text-sm text-destructive"
         >
           {error}
+        </div>
+      )}
+
+      {cardDeleteRefreshError === null ? null : (
+        <div
+          role="alert"
+          data-testid="kanban-card-delete-refresh-error"
+          tabIndex={-1}
+          className="rounded-lg border border-destructive bg-destructive/5 px-2.5 py-2 text-sm text-destructive"
+        >
+          {cardDeleteRefreshError}
         </div>
       )}
 
@@ -3554,6 +4019,7 @@ export function KanbanView({
                           }}
                           onMoveTo={moveToColumn}
                           onReorder={reorder}
+                          onDelete={openCardDelete}
                           onDragStart={startDrag}
                           shouldSuppressClick={() => consumeDragClickSuppression(task.id)}
                           onCardPointerDown={() => {
@@ -3642,6 +4108,61 @@ export function KanbanView({
           }}
           onCancel={cancelDeleteColumn}
         />
+      )}
+
+      {cardDeleteTarget === null ? null : (
+        <ModalDialog
+          open
+          label="Удалить задачу"
+          testId="kanban-card-delete-dialog"
+          onClose={cancelCardDelete}
+          className="m-auto w-[calc(100vw-2rem)] max-w-[30rem] rounded-xl border border-border bg-card p-0 text-card-foreground shadow-2xl backdrop:bg-black/45"
+        >
+          <div className="flex flex-col gap-3 p-4">
+            <div className="flex flex-col gap-1">
+              <h2 className="m-0 text-base font-semibold">Удалить задачу?</h2>
+              <p className="m-0 text-xs text-muted-foreground">
+                Задача «{cardDeleteTarget.title}» будет удалена вместе с подзадачами. Действие
+                нельзя отменить.
+              </p>
+            </div>
+
+            {cardDeleteError === null ? null : (
+              <p
+                role="alert"
+                data-testid="kanban-card-delete-error"
+                className="m-0 text-xs text-destructive"
+              >
+                {cardDeleteError}
+              </p>
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                data-testid="kanban-card-delete-cancel"
+                disabled={cardDeleteSubmitting}
+                onClick={cancelCardDelete}
+                className="inline-flex min-h-10 items-center rounded-md border border-border bg-background px-3 text-sm font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:opacity-50"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                data-testid="kanban-card-delete-confirm"
+                disabled={cardDeleteSubmitting}
+                aria-busy={cardDeleteSubmitting}
+                onClick={() => {
+                  void confirmCardDelete();
+                }}
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-md bg-destructive px-3 text-sm font-medium text-white hover:bg-destructive/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-destructive focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Trash2 aria-hidden="true" className="size-3.5 shrink-0" />
+                {cardDeleteSubmitting ? "Удаление…" : "Удалить задачу"}
+              </button>
+            </div>
+          </div>
+        </ModalDialog>
       )}
 
       {!bulkDeleteOpen ? null : (

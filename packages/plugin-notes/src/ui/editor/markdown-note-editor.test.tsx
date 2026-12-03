@@ -1,9 +1,28 @@
 import "@testing-library/jest-dom/vitest";
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MarkdownNoteEditor, type MarkdownNoteEditorProps } from "./markdown-note-editor.tsx";
+
+// emoji-mart тянет JSON через Node ESM без import attribute и падает в
+// externalized-модуле Vitest. Unit-тест проверяет открытие сетки и порог
+// запроса, поэтому actual-контроллер получает детерминированные items;
+// реальная загрузка emoji-mart покрыта production E2E.
+vi.mock("@blocknote/react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@blocknote/react")>();
+  const Controller = actual.GridSuggestionMenuController as unknown as (
+    props: Record<string, unknown>,
+  ) => ReactElement;
+
+  return {
+    ...actual,
+    GridSuggestionMenuController: (props: Record<string, unknown>) => (
+      <Controller {...props} getItems={async () => [{ id: "😀", icon: "😀" }]} />
+    ),
+  };
+});
 
 const DEFAULT_NOTE_ID = "note-1";
 const DEFAULT_VALUE = "Привет";
@@ -96,6 +115,34 @@ function blockEditorFor(content: HTMLElement): TestBlockEditor {
   }
 
   throw new Error("BlockNote editor не найден в React fiber");
+}
+
+/**
+ * Открывает emoji-сетку тем же публичным API, которым пользуется slash-пункт,
+ * но без `ignoreQueryLength`: это воспроизводит обычный ввод `:` с пустым
+ * запросом. Default BlockNote picker скрывал такую сетку из-за minQueryLength.
+ */
+function openEmojiPicker(content: HTMLElement): void {
+  const editor = blockEditorFor(content);
+  const firstBlock = editor.document.at(0);
+  if (firstBlock === undefined) throw new Error("В документе нет блоков");
+  editor.setTextCursorPosition(firstBlock, "end");
+  // SuggestionMenuView читает geometry decoration-узла; jsdom не даёт
+  // toJSON, поэтому повторяем mock из существующего slash-helper.
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: 10,
+    bottom: 10,
+    width: 10,
+    height: 10,
+    toJSON: () => ({}),
+  } as DOMRect);
+  editor.getExtension("suggestionMenu")?.openSuggestionMenu(":", {
+    deleteTriggerCharacter: true,
+  });
 }
 
 /**
@@ -309,6 +356,59 @@ describe("MarkdownNoteEditor: readOnly и disabled", () => {
     expect(content).toHaveAttribute("aria-disabled", "true");
     expect(content).toHaveAttribute("contenteditable", "false");
   });
+});
+
+describe("MarkdownNoteEditor: эмодзи-пикер", () => {
+  it("открывает сетку по двоеточию без минимальной длины запроса", async () => {
+    const { container } = renderEditor({ value: "" });
+    const content = await waitForReady(container);
+
+    openEmojiPicker(content);
+
+    const options = await screen.findAllByRole("option", undefined, { timeout: 15_000 });
+    expect(options.length).toBeGreaterThan(0);
+    // Default picker отключён: одновременно существует ровно одно меню.
+    expect(container.querySelectorAll("#bn-grid-suggestion-menu")).toHaveLength(1);
+  }, 20_000);
+
+  it("не рендерит сетку в read-only режиме", async () => {
+    const { container } = renderEditor({ value: "", readOnly: true });
+    const content = await waitForReady(container);
+
+    expect(content).toHaveAttribute("contenteditable", "false");
+    expect(container.querySelector("#bn-grid-suggestion-menu")).toBeNull();
+    expect(screen.queryAllByRole("option")).toHaveLength(0);
+  });
+
+  it("открывает сетку из slash-пункта «Эмодзи»", async () => {
+    const { container } = renderEditor({ value: "" });
+    const content = await waitForReady(container);
+    const editor = blockEditorFor(content);
+    const firstBlock = editor.document.at(0);
+    if (firstBlock === undefined) throw new Error("В документе нет блоков");
+    editor.setTextCursorPosition(firstBlock, "end");
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 10,
+      bottom: 10,
+      width: 10,
+      height: 10,
+      toJSON: () => ({}),
+    } as DOMRect);
+    editor.getExtension("suggestionMenu")?.openSuggestionMenu("/", {
+      deleteTriggerCharacter: true,
+    });
+    const emojiItem = await screen.findByRole("option", { name: /Эмодзи/u });
+    fireEvent.click(emojiItem);
+
+    expect(
+      (await screen.findAllByRole("option", undefined, { timeout: 15_000 })).length,
+    ).toBeGreaterThan(0);
+    expect(container.querySelectorAll("#bn-grid-suggestion-menu")).toHaveLength(1);
+  }, 20_000);
 });
 
 describe("MarkdownNoteEditor: отмена picker из slash-меню", () => {

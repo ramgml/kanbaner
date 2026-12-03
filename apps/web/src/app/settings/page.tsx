@@ -1,6 +1,6 @@
 import Link from "next/link";
 
-import { Blocks, Info, LayoutDashboard, Palette, Settings } from "lucide-react";
+import { Blocks, Info, LayoutDashboard, LayoutList, Palette, Settings } from "lucide-react";
 
 import { Button } from "../../components/ui/button";
 import {
@@ -10,6 +10,7 @@ import {
   CardHeader,
   CardTitle,
 } from "../../components/ui/card";
+import { CardDisplaySetting } from "../../components/shell/card-display-setting";
 import { FontSizeSetting } from "../../components/shell/font-size-setting";
 import { UiSlot } from "../../components/shell/ui-slot";
 import { SETTINGS_PLUGINS_HREF } from "../../components/shell/nav-items";
@@ -73,6 +74,21 @@ export default function SettingsPage() {
         </CardHeader>
         <CardContent>
           <FontSizeSetting />
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <LayoutList aria-hidden="true" className="size-4" />
+            Карточки
+          </CardTitle>
+          <CardDescription>
+            Поля, которые показываются на карточках канбана. Изменения применяются сразу.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <CardDisplaySetting />
         </CardContent>
       </Card>
 

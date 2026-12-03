@@ -805,7 +805,7 @@ reindex()      → идемпотентная полная переиндекс�
 - `http = true` означает доступность через общий command/query transport.
 - Плагин не регистрирует собственные HTTP-маршруты в MVP.
 - Аутентификация и лимиты выполняются ядром.
-- Отдельный `/api/opencode/*` принадлежит composition root и является внутренним UI transport внешней интеграции, а не маршрутом плагина или command/query API. Он не экспортирует доменные операции, использует same-origin/client guard и не передаёт Bearer token в браузер.
+- Отдельный `/api/opencode/*` принадлежит composition root и является внутренним UI transport внешней интеграции, а не маршрутом плагина или command/query API. Он не экспортирует доменные операции, использует same-origin/client guard и не передаёт Bearer token в браузер. Prompt execution отделён от жизни NDJSON-подписчика; disconnect не отменяет turn, а явный Stop использует отдельный cancel endpoint со stable turn ID.
 - Схемы валидируются до вызова обработчика.
 
 ### MCP
