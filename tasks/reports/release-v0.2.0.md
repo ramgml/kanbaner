@@ -57,12 +57,13 @@ Chromium.
 
 Проверки выполняются на pinned Node.js `24.22.2` и pnpm `12.18.0`.
 
-- [ ] Frozen lockfile install со strict peer dependencies, без deprecated и
-      unmet peer dependencies.
-- [ ] Полный `pnpm check`, включая unit/integration/contract/conformance и
-      production build.
+- [x] Frozen lockfile install со strict peer dependencies, без deprecated и
+      unmet peer dependencies. Lockfile не изменился.
+- [x] Полный `pnpm check`, включая unit/integration/contract/conformance и
+      production build: **164 test files / 2326 tests**, exit 0. Сохраняются 6
+      известных Turbopack warnings о dynamic filesystem tracing.
 - [ ] Import boundaries, composition root и native SQLite smoke.
-- [ ] Полный production Playwright Chromium.
+- [x] Полный production Playwright Chromium: **186/186**.
 - [ ] Миграции на чистой базе и повторный запуск.
 - [ ] Обновление копии данных с `v0.1.0`.
 - [ ] Online `.backup()` активного provider и offline restore в новый каталог.
@@ -72,9 +73,18 @@ Chromium.
 
 ## Публикация
 
-Заполняется после фактической публикации. Необходимо зафиксировать merge в
-`main`, annotated tag `v0.2.0`, GitHub Release, archive/checksum assets,
-обратный merge в `dev`, development-версию `0.3.0-dev.0` и удаление ветки.
+Заполняется после фактической публикации. Порядок публикации:
+
+1. Merge release-ветки в `main` через `--no-ff` и проверки на `main`.
+2. Annotated tag `v0.2.0` на коммите `main`.
+3. Обратный merge release-ветки в `dev` и проверки на `dev`.
+4. Установка следующей development-версии `0.3.0-dev.0` в `dev`.
+5. Удаление release-ветки после успешной интеграции.
+6. GitHub Release и source archive от `v0.2.0` с lockfile, документацией,
+   changelog и SHA-256 assets.
+
+Release review не нашло blocker/high/medium. Его low о порядке публикации
+исправлен этим нумерованным планом.
 
 ## Известные ограничения
 
