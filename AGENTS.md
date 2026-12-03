@@ -185,6 +185,7 @@ Kanbaner — локальная однопользовательская сис�
 - Токен не попадает в клиентский JavaScript, журналы и ответы.
 - Все операции `/api/v1`, кроме health, требуют Bearer token.
 - `/api/opencode/*` является отдельным внутренним UI transport: same-origin проверки и `x-kanbaner-client: ui` обязательны, токен в браузер не передаётся.
+- Валидным OpenCode prompt владеет процессный TurnRunner, а не HTTP-запрос браузера. Disconnect, закрытие панели и reload только отсоединяют NDJSON; явная остановка идёт через `POST /api/opencode/session/{sessionID}/cancel` со stable `turnID` и не смешивается с transport abort. После reload UI восстанавливает активный turn по сохранённым ID через canonical status GET, без повторного prompt и live replay.
 - OpenCode использует только внешний Service через `Service.ensure()`; сессии ограничены агентом `kanbaner` и `metadata.source=kanbaner`.
 - Вложения OpenCode передаются только inline `data:` URL в prompt выбранной модели; не читаются `file:` URL, произвольные server paths и файлы с диска.
 - Вложения: до 5 файлов и 8 MiB суммарно, UTF-8 текст до 1 MiB, image/PDF до 5 MiB каждый; сервер проверяет канонический Base64, UTF-8 и сигнатуры, а browser history получает только `name` и `mime` без base64. Image preview загружается отдельным same-origin binary endpoint по точным session/message/attachment index с той же session ownership и UI guard.
