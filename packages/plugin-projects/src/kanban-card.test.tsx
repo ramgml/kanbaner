@@ -728,43 +728,46 @@ describe("KanbanCard", () => {
   });
 
   it("не рендерит срок без даты и не создаёт пустых metadata/footer", () => {
-    // makeTask по умолчанию без срока: бейджа и текста «Срок не задан» нет.
-    renderCard(makeTask());
+    const undatedCases: Array<string | null> = [null, "", "   "];
 
-    expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
-    expect(screen.getByTestId("kanban-card-task-1")).not.toHaveTextContent("Срок не задан");
-    // Остальные metadata остаются и по-прежнему в общем footer.
-    expect(screen.getByTestId("kanban-priority-task-1")).toBeInTheDocument();
-    expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
-    expect(screen.getByTestId("kanban-card-footer-task-1")).toContainElement(
-      screen.getByTestId("kanban-card-metadata-task-1"),
-    );
-
-    cleanup();
-
-    // Пустая/whitespace-дата не считается заданным сроком.
-    renderCard(makeTask({ dueAt: "   " }));
-
-    expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
-    expect(screen.getByTestId("kanban-card-task-1")).not.toHaveTextContent("Срок не задан");
-
-    cleanup();
-
-    // Срок включён настройкой, но даты нет: нет ни metadata, ни footer.
-    act(() => {
-      setCardDisplay("project-1", {
-        priority: false,
-        due: true,
-        subtasks: false,
-        showCheckbox: false,
+    for (const dueAt of undatedCases) {
+      // Нет даты: бейджа и текста «Срок не задан» нет, но остальные metadata
+      // остаются и по-прежнему живут в общем footer.
+      act(() => {
+        setCardDisplay("project-1", { ...CARD_DISPLAY_DEFAULT });
       });
-    });
 
-    renderCard(makeTask());
+      renderCard(makeTask({ dueAt }));
 
-    expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
-    expect(screen.queryByTestId("kanban-card-metadata-task-1")).toBeNull();
-    expect(screen.queryByTestId("kanban-card-footer-task-1")).toBeNull();
+      expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
+      expect(screen.getByTestId("kanban-card-task-1")).not.toHaveTextContent("Срок не задан");
+      expect(screen.getByTestId("kanban-priority-task-1")).toBeInTheDocument();
+      expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
+      expect(screen.getByTestId("kanban-card-footer-task-1")).toContainElement(
+        screen.getByTestId("kanban-card-metadata-task-1"),
+      );
+
+      cleanup();
+
+      // Срок включён настройкой, но даты нет: нет ни metadata, ни footer,
+      // ни пустой высоты под ними.
+      act(() => {
+        setCardDisplay("project-1", {
+          priority: false,
+          due: true,
+          subtasks: false,
+          showCheckbox: false,
+        });
+      });
+
+      renderCard(makeTask({ dueAt }));
+
+      expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
+      expect(screen.queryByTestId("kanban-card-metadata-task-1")).toBeNull();
+      expect(screen.queryByTestId("kanban-card-footer-task-1")).toBeNull();
+
+      cleanup();
+    }
   });
 
   it("показывает бейдж срока при заданной дате и скрывает его только настройкой due", () => {
