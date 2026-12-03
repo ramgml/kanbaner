@@ -6,6 +6,94 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-03
+
+Второй minor-релиз Kanbaner. Добавляет удаление и настройку полей карточек,
+эмодзи-пикер в заметках и устойчивое выполнение OpenCode prompt: закрытие
+панели и reload не прерывают ход, Stop выполняется явной серверной отменой, а
+после reload активный ход восстанавливается без повторной отправки.
+
+**Границы релиза:** новых миграций и изменений `/api/v1` нет. Публикуются
+только исходники с `pnpm-lock.yaml`, документацией и changelog; готовых
+бинарных сборок, npm-пакетов и Docker-образов нет. Требуются Node.js `24.22.2`
+и pnpm `12.18.x`.
+
+**Ограничение проверки:** по явному решению пользователя установка, сборка,
+нативный `better-sqlite3`, миграции и E2E на Windows в этом релизе не
+выполнялись. Обязательными остаются проверки на Linux и в Chromium; поддержка
+Windows этим решением не отменяется и требует отдельного подтверждения.
+
+**Установка и обновление:** обновление с `0.1.0` не требует преобразования
+данных. Создайте online backup через Storage Provider (`.backup()`),
+остановите приложение, установите и запустите `0.2.0`. Offline restore
+допускается только на остановленном приложении и только в новый каталог
+данных. Автоматический downgrade не поддерживается.
+
+### Added
+
+- Меню одиночной карточки содержит destructive-пункт «Удалить» с отдельным
+  подтверждением и вызовом существующей `task.delete` по актуальной
+  `expectedVersion`; подзадачи удаляются каскадно.
+- Общие настройки `/settings` управляют отображением приоритета, срока и
+  подзадач на карточках. Значение `kanbaner.ui.cardDisplay` хранится в
+  браузере, применяется сразу и синхронизируется между вкладками; публичный
+  store/hook доступен через `@kanbaner/task-ui`.
+- Эмодзи-пикер в редакторе заметок открывается вводом `:` и через slash-пункт
+  «Эмодзи»; в read-only режиме picker не открывается.
+- Процессный OpenCode TurnRunner владеет выполнением prompt вместо браузерного
+  NDJSON-запроса. Disconnect, закрытие панели и reload только отсоединяют
+  подписчика и не отменяют execution.
+- Явная остановка OpenCode prompt использует
+  `POST /api/opencode/session/{sessionID}/cancel` со stable `turnID` и
+  admission-aware `session.inbox.cancel` + `session.interrupt`.
+- После reload текущей вкладки панель восстанавливает активный turn по
+  `sessionStorage["kanbaner.opencode.activeTurn.v1"]` и canonical status GET,
+  без повторного prompt и повторного воспроизведения live delta.
+
+### Changed
+
+- Версия приложения и всех private workspace packages синхронизирована с
+  `0.2.0`; production built-in plugin manifests также отображают `0.2.0`.
+  `kanbaner.projects` зависит от `kanbaner.tasks` `^0.2.0`. Plugin Contract
+  остаётся независимым `v1`, Host API — `1.0.0`.
+- Меню карточки находится справа сверху, чекбокс — под ним, а заголовок
+  начинается на верхней границе карточки и обтекает правую колонку контролов.
+  Открытие меню не меняет геометрию карточки.
+- OpenCode Stop отделён от transport abort: локальное закрытие NDJSON-потока
+  отменой prompt не считается.
+
+### Fixed
+
+- Устранены гонки удаления карточки при смене проекта, включая A→B→A,
+  повторное использование stale `expectedVersion`, потеря фокуса и неуспешная
+  перечитка доски. До успешного refresh повторное удаление блокируется.
+- Устранены гонки OpenCode cancel/admission: поздний admission, повторная
+  отмена и terminal-состояние не перезаписывают исход хода.
+- Исправлен race раннего `beforeunload`: навигация во время running не стирает
+  active-turn запись до reload, а отменённая навигация не создаёт бессрочную
+  защёлку.
+- Усилена redaction structural/cross-bundle ошибок OpenCode: публичные ответы
+  не содержат upstream message, response body, headers и provider settings.
+
+### Security
+
+- TurnRunner ограничивает ownership, alias-map, TTL и число retained turns.
+- Cancel принимает strict JSON `{turnID}` только при same-origin проверках и
+  `x-kanbaner-client: ui`; unknown/foreign turn не вызывает upstream-отмену.
+  Повторный cancel идемпотентен.
+- NDJSON backpressure ограничен. Новый внутренний cancel-маршрут не входит в
+  `/api/v1`, discovery или MCP и не даёт доступа к базе данных.
+
+### Migrations
+
+- Схема SQLite, инфраструктурные миграции и миграции встроенных плагинов не
+  менялись относительно `0.1.0`; новых миграций нет.
+- Порядок обновления с `0.1.0`: создать online backup через Storage Provider,
+  остановить приложение, установить и запустить `0.2.0`.
+- Откат выполняется запуском предыдущей версии с резервной копией,
+  восстановленной в новый каталог данных. Автоматический downgrade не
+  поддерживается. Проверки миграций и восстановления на Windows не выполнялись.
+
 ## [0.1.0] - 2026-11-26
 
 Первый стабильный релиз Kanbaner. Закрывает оставшиеся MVP gaps после
@@ -181,6 +269,7 @@ online backup через Storage Provider; восстановление выпо
   выполняется запуском предыдущей версии с восстановленной копией в новом
   каталоге данных; автоматический downgrade не поддерживается.
 
-[Unreleased]: https://github.com/ramgml/kanbaner/compare/v0.1.0...dev
+[Unreleased]: https://github.com/ramgml/kanbaner/compare/v0.2.0...dev
+[0.2.0]: https://github.com/ramgml/kanbaner/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/ramgml/kanbaner/compare/v0.1.0-rc.0...v0.1.0
 [0.1.0-rc.0]: https://github.com/ramgml/kanbaner/releases/tag/v0.1.0-rc.0
