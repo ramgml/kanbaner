@@ -4216,8 +4216,13 @@ test.describe("канбан в production shell", () => {
       await page.waitForTimeout(500);
       expect(requestBodies).toHaveLength(0);
       await expect(priority).toBeEnabled();
+      await expect(priority).toBeFocused();
 
-      await priority.selectOption("high");
+      // Выбираем high клавиатурой native-списка, а не `selectOption`:
+      // из medium ArrowDown ведёт к high, Enter фиксирует выбор.
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+      await expect(priority).toHaveValue("high");
 
       await expect.poll(() => requestBodies.length).toBe(1);
 
@@ -4241,6 +4246,164 @@ test.describe("канбан в production shell", () => {
       await expect(page.getByTestId("kanban-details")).toBeVisible();
       await expect(page.getByTestId("kanban-modal-title")).toHaveText(updatedTitle);
       await expect(page.getByTestId("kanban-modal-priority")).toHaveValue("high");
+    });
+
+    test("Escape с приоритета без выбора и Tab сохраняют inline-title один раз", async ({
+      page,
+    }) => {
+      const projectTitle = uniqueTitle("Проект Escape приоритета");
+      const taskTitle = uniqueTitle("Задача Escape приоритета");
+      const updatedTitle = uniqueTitle("Заголовок после Escape");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+
+      await openKanban(page, projectTitle);
+
+      const requestBodies = captureTaskUpdateBodies(page);
+
+      await openCardModal(page, taskId, taskTitle);
+      await page.getByTestId("kanban-modal-title").click();
+
+      const titleInput = page.getByTestId("kanban-title-input");
+
+      await expect(titleInput).toBeFocused();
+      await titleInput.fill(updatedTitle);
+
+      const priority = page.getByTestId("kanban-modal-priority");
+
+      await priority.click();
+      await expect(priority).toBeFocused();
+
+      // Escape закрывает native-список без `change`. Отложенный autosave
+      // должен сработать только после реального ухода фокуса.
+      await page.keyboard.press("Escape");
+      await expect(priority).toHaveValue("medium");
+      await page.waitForTimeout(500);
+      expect(requestBodies).toHaveLength(0);
+
+      await page.keyboard.press("Tab");
+
+      await expect.poll(() => requestBodies.length).toBe(1);
+
+      const body = requestBodies[0] ?? "";
+
+      expect(body).toContain(updatedTitle);
+      expect(body).not.toContain('"priority"');
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(updatedTitle);
+      await expect(page.getByTestId("kanban-modal-priority")).toHaveValue("medium");
+
+      // Повторный blur не отправляет вторую команду.
+      await page.waitForTimeout(500);
+      expect(requestBodies).toHaveLength(1);
+    });
+
+    test("Shift+Tab с приоритета без выбора сохраняет inline-title один раз", async ({ page }) => {
+      const projectTitle = uniqueTitle("Проект Shift+Tab приоритета");
+      const taskTitle = uniqueTitle("Задача Shift+Tab приоритета");
+      const updatedTitle = uniqueTitle("Заголовок после Shift+Tab");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+
+      await openKanban(page, projectTitle);
+
+      const requestBodies = captureTaskUpdateBodies(page);
+
+      await openCardModal(page, taskId, taskTitle);
+      await page.getByTestId("kanban-modal-title").click();
+
+      const titleInput = page.getByTestId("kanban-title-input");
+
+      await expect(titleInput).toBeFocused();
+      await titleInput.fill(updatedTitle);
+
+      const priority = page.getByTestId("kanban-modal-priority");
+
+      // Фокусируем программно, чтобы не открывать native-popup: Shift+Tab
+      // проверяет именно уход фокуса с контрола без изменения значения.
+      await priority.focus();
+      await expect(priority).toBeFocused();
+
+      await page.keyboard.press("Shift+Tab");
+
+      await expect.poll(() => requestBodies.length).toBe(1);
+
+      const body = requestBodies[0] ?? "";
+
+      expect(body).toContain(updatedTitle);
+      expect(body).not.toContain('"priority"');
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(updatedTitle);
+      await expect(page.getByTestId("kanban-modal-priority")).toHaveValue("medium");
+
+      await page.waitForTimeout(500);
+      expect(requestBodies).toHaveLength(1);
+    });
+
+    test("A→B с приоритета после Escape сохраняет title и открывает родителя", async ({ page }) => {
+      const projectTitle = uniqueTitle("Проект A→B приоритета");
+      const parentTitle = uniqueTitle("Родитель A→B");
+      const subtaskTitle = uniqueTitle("Подзадача A→B");
+      const updatedTitle = uniqueTitle("Подзадача после Escape");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      await createTask(page, { projectTitle, title: parentTitle, status: "todo" });
+      await createTask(page, {
+        projectTitle,
+        parentTitle,
+        title: subtaskTitle,
+        status: "todo",
+      });
+
+      await openKanban(page, projectTitle);
+
+      const parentId = await cardIdByTitle(page, parentTitle);
+
+      await openCardModal(page, parentId, parentTitle);
+
+      const subtaskItem = page
+        .getByTestId("kanban-modal-subtasks")
+        .locator('[data-testid^="kanban-subtask-"]')
+        .filter({ hasText: subtaskTitle });
+
+      await expect(subtaskItem).toHaveCount(1);
+      await subtaskItem.click();
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(subtaskTitle);
+      await expect(page.getByTestId("kanban-modal-parent")).toContainText(parentTitle);
+
+      const requestBodies = captureTaskUpdateBodies(page);
+
+      await page.getByTestId("kanban-modal-title").click();
+
+      const titleInput = page.getByTestId("kanban-title-input");
+
+      await titleInput.fill(updatedTitle);
+
+      const priority = page.getByTestId("kanban-modal-priority");
+
+      await priority.click();
+      await expect(priority).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(priority).toHaveValue("medium");
+      await expect(page.getByTestId("kanban-draft-confirm")).toHaveCount(0);
+
+      // Переход к родителю не должен терять черновик: сначала успешный
+      // autosave, затем смена выбранной карточки.
+      await page.getByTestId("kanban-modal-parent").click();
+
+      await expect.poll(() => requestBodies.length).toBe(1);
+
+      const body = requestBodies[0] ?? "";
+
+      expect(body).toContain(updatedTitle);
+      expect(body).not.toContain('"priority"');
+
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(parentTitle);
+      // Родитель перечитывает подзадачи уже после сохранения.
+      await expect(page.getByTestId("kanban-modal-subtasks")).toContainText(updatedTitle);
     });
 
     test("создаёт подзадачу в модале, открывает её и меняет статус", async ({ page }) => {

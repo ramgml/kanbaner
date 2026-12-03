@@ -1182,6 +1182,183 @@ describe("TaskOverlay Trello-модал", () => {
     expect(priority).toHaveValue("medium");
   });
 
+  it("Tab-уход с приоритета без выбора сохраняет inline-title один раз", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { title: "Задача A", status: "todo" })],
+    };
+    const operations = createOperations(board);
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+    const priority = screen.getByTestId("kanban-modal-priority");
+
+    fireEvent.change(titleInput, { target: { value: "Черновик Tab" } });
+    priority.focus();
+    fireEvent.pointerDown(priority);
+    fireEvent.blur(titleInput, { relatedTarget: priority });
+
+    expect(updateCalls()).toHaveLength(0);
+
+    // Пользователь закрыл native-список (Escape/текущее значение) и ушёл
+    // клавишей Tab. Blur select обязан возобновить отложенный autosave.
+    const due = screen.getByTestId("kanban-modal-due");
+
+    due.focus();
+    fireEvent.blur(priority, { relatedTarget: due });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+    expect(inputOf(updateCalls()[0]?.input ?? {})).toEqual({
+      id: "a",
+      expectedVersion: 1,
+      title: "Черновик Tab",
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-modal-title")).toHaveTextContent("Черновик Tab");
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(due);
+    });
+    expect(updateCalls()).toHaveLength(1);
+  });
+
+  it("не теряет dirty inline draft при A→B с приоритета", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [
+        makeTask("a", { parentTaskId: "b", title: "Задача A", status: "todo" }),
+        makeTask("b", { title: "Задача B", status: "in_progress", position: 0 }),
+      ],
+    };
+    const operations = createOperations(board);
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+    const priority = screen.getByTestId("kanban-modal-priority");
+
+    fireEvent.change(titleInput, { target: { value: "Черновик A→B" } });
+    priority.focus();
+    fireEvent.pointerDown(priority);
+    fireEvent.blur(titleInput, { relatedTarget: priority });
+
+    expect(updateCalls()).toHaveLength(0);
+
+    const parent = await screen.findByTestId("kanban-modal-parent");
+
+    fireEvent.focus(parent);
+    fireEvent.blur(priority, { relatedTarget: parent });
+    fireEvent.click(parent);
+
+    // Переход к родителю не должен молча удалить draft: сначала успешный
+    // autosave, затем смена выбранной карточки.
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+    expect(inputOf(updateCalls()[0]?.input ?? {})).toMatchObject({
+      id: "a",
+      expectedVersion: 1,
+      title: "Черновик A→B",
+    });
+    expect(board.tasks.find((task) => task.id === "a")?.title).toBe("Черновик A→B");
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-modal-title")).toHaveTextContent("Задача B");
+    });
+  });
+
+  it("не уходит на родителя при невалидном inline title", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [
+        makeTask("a", { parentTaskId: "b", title: "Задача A", status: "todo" }),
+        makeTask("b", { title: "Задача B", status: "in_progress", position: 0 }),
+      ],
+    };
+    const operations = createOperations(board);
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+    const priority = screen.getByTestId("kanban-modal-priority");
+
+    fireEvent.change(titleInput, { target: { value: "   " } });
+    priority.focus();
+    fireEvent.pointerDown(priority);
+    fireEvent.blur(titleInput, { relatedTarget: priority });
+    fireEvent.change(priority, { target: { value: "high" } });
+
+    const parent = await screen.findByTestId("kanban-modal-parent");
+
+    fireEvent.focus(parent);
+    fireEvent.blur(priority, { relatedTarget: parent });
+    fireEvent.click(parent);
+
+    // Переход не должен молча потерять невалидный черновик: карточка A
+    // остаётся открытой, показана ошибка, команда не отправлена.
+    expect(await screen.findByTestId("kanban-inline-error")).toHaveTextContent(
+      "Укажите название задачи",
+    );
+    expect(updateCalls()).toHaveLength(0);
+    expect(screen.getByTestId("kanban-title-input")).toHaveValue("   ");
+    expect(screen.getByTestId("kanban-modal")).toHaveAttribute("data-task-version", "1");
+    expect(screen.getByTestId("kanban-modal-parent")).toBeInTheDocument();
+    expect(screen.getByTestId("kanban-modal-priority")).toHaveValue("high");
+  });
+
+  it("priority draft участвует в dirty guard закрытия", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { title: "Задача A", status: "todo" })],
+    };
+    const operations = createOperations(board);
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+    const priority = screen.getByTestId("kanban-modal-priority");
+
+    fireEvent.change(titleInput, { target: { value: "   " } });
+    priority.focus();
+    fireEvent.pointerDown(priority);
+    fireEvent.blur(titleInput, { relatedTarget: priority });
+    fireEvent.change(priority, { target: { value: "high" } });
+
+    // Даже без валидной команды локальный выбор приоритета удерживает
+    // dirty guard и требует явного решения.
+    fireEvent.keyDown(screen.getByTestId("kanban-details"), { key: "Escape" });
+
+    expect(await screen.findByTestId("kanban-draft-confirm")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("kanban-draft-keep"));
+
+    expect(screen.queryByTestId("kanban-draft-confirm")).toBeNull();
+    expect(screen.getByTestId("kanban-modal-priority")).toHaveValue("high");
+    expect(updateCalls()).toHaveLength(0);
+  });
+
   it("не отправляет приоритет при пустом inline title и не теряет черновик", async () => {
     setDesktopViewport(true);
     const board: FakeBoard = {
@@ -1212,11 +1389,32 @@ describe("TaskOverlay Trello-модал", () => {
     });
     expect(updateCalls()).toHaveLength(0);
     expect(screen.getByTestId("kanban-title-input")).toHaveValue("   ");
+    // Выбор приоритета остаётся локальным черновиком, хотя команда не ушла.
     await waitFor(() => {
-      expect(priority).toHaveValue("medium");
+      expect(priority).toHaveValue("high");
     });
     expect(screen.queryByTestId("kanban-inline-stale")).toBeNull();
     expect(board.tasks.find((task) => task.id === "a")?.version).toBe(1);
+
+    // После исправления заголовка явное сохранение отправляет оба поля.
+    fireEvent.change(screen.getByTestId("kanban-title-input"), {
+      target: { value: "Исправленный заголовок" },
+    });
+    fireEvent.keyDown(screen.getByTestId("kanban-title-input"), { key: "Enter" });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+    expect(inputOf(updateCalls()[0]?.input ?? {})).toEqual({
+      id: "a",
+      expectedVersion: 1,
+      title: "Исправленный заголовок",
+      priority: "high",
+    });
+    expect(board.tasks.find((task) => task.id === "a")).toMatchObject({
+      title: "Исправленный заголовок",
+      priority: "high",
+    });
   });
 
   it("ошибка сервера при combined-сохранении оставляет inline draft и приоритет", async () => {
@@ -1253,9 +1451,12 @@ describe("TaskOverlay Trello-модал", () => {
       priority: "high",
     });
     expect(screen.getByTestId("kanban-title-input")).toHaveValue("Черновик при ошибке");
+    // INTERNAL сохраняет оба локальных значения: select показывает выбор,
+    // а повторная явная попытка отправит title и priority вместе.
     await waitFor(() => {
-      expect(priority).toHaveValue("medium");
+      expect(priority).toHaveValue("high");
     });
+    expect(screen.queryByTestId("kanban-inline-stale")).toBeNull();
   });
 
   it("VERSION_CONFLICT combined-сохранения не создаёт вторую команду и сохраняет черновик", async () => {
@@ -1305,6 +1506,15 @@ describe("TaskOverlay Trello-модал", () => {
     });
     expect(screen.getByTestId("kanban-title-input")).toHaveValue("Локальная правка");
     expect(screen.getByTestId("kanban-modal")).toHaveAttribute("data-task-version", "2");
+    // Выбор приоритета остаётся локальным, а уход с select не создаёт
+    // автоматическую вторую команду после конфликта.
+    expect(screen.getByTestId("kanban-modal-priority")).toHaveValue("high");
+    fireEvent.blur(screen.getByTestId("kanban-modal-priority"), { relatedTarget: null });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(updateCalls()).toHaveLength(1);
+    expect(screen.getByTestId("kanban-modal-priority")).toHaveValue("high");
   });
 
   it("при VERSION_CONFLICT показывает сообщение и перечитывает серверную версию", async () => {

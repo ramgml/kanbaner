@@ -192,6 +192,14 @@ function inlineValueChanged(session: InlineEditSession): boolean {
     : session.draft !== session.initial;
 }
 
+/** В сессии есть незасохранённый текст или выбранный приоритет. */
+function inlineSessionDirty(session: InlineEditSession, task: Task): boolean {
+  return (
+    inlineValueChanged(session) ||
+    (session.priorityDraft !== null && session.priorityDraft !== task.priority)
+  );
+}
+
 /** Поле всё ещё отличается от серверного значения. */
 function fieldConflicted(
   field: QuickDraftField,
@@ -379,6 +387,8 @@ export function TaskOverlay({
   const quickBaselineRef = useRef<QuickBaseline | null>(null);
   const pendingEditRef = useRef<PendingEdit | null>(null);
   const pendingEditIdRef = useRef(0);
+  /** Единственный in-flight inline-save: blur и переход не дублируют команду. */
+  const inlineSavePromiseRef = useRef<Promise<boolean> | null>(null);
   const dirtySnapshotRef = useRef<DirtySnapshot>({
     inline: false,
     column: false,
@@ -394,7 +404,10 @@ export function TaskOverlay({
     currentTask !== null && inlineSession !== null && inlineSession.taskId === currentTask.id
       ? inlineSession
       : null;
-  const inlineDirty = activeInlineSession !== null && inlineValueChanged(activeInlineSession);
+  const inlineDirty =
+    currentTask !== null &&
+    activeInlineSession !== null &&
+    inlineSessionDirty(activeInlineSession, currentTask);
   const inlineStale =
     currentTask !== null &&
     activeInlineSession !== null &&
@@ -755,7 +768,7 @@ export function TaskOverlay({
       }
 
       // Второй редактор не должен молча выбросить изменённый черновик.
-      if (inlineValueChanged(activeInlineSession)) {
+      if (inlineSessionDirty(activeInlineSession, currentTask)) {
         setInlineError("Сначала сохраните или отмените изменение в текущем поле.");
         return;
       }
@@ -773,6 +786,7 @@ export function TaskOverlay({
       initial,
       draft: initial,
       expectedVersion: currentTask.version,
+      priorityDraft: null,
     });
   };
 
@@ -793,38 +807,51 @@ export function TaskOverlay({
     setCloseConfirm(false);
   };
 
-  const saveInlineEdit = async (): Promise<void> => {
-    if (currentTask === null || activeInlineSession === null || busyRef.current) {
-      return;
+  /**
+   * Сохраняет inline-черновик, при наличии — вместе с выбранным приоритетом.
+   *
+   * Возвращает `false` при ошибке или невалидном заголовке: вызывающий переход
+   * не должен менять карточку, пока черновик не сохранён или явно отменён.
+   */
+  const saveInlineEditInternal = (
+    sessionOverride?: InlineEditSession,
+  ): boolean | Promise<boolean> => {
+    if (currentTask === null) {
+      return true;
     }
 
-    const session = activeInlineSession;
-    let input: TaskUpdateInput;
+    const session = sessionOverride ?? activeInlineSession;
+
+    if (session === null) {
+      return true;
+    }
+
+    if (busyRef.current) {
+      return false;
+    }
+
+    // Приоритет отправляется только если он отличается от серверного:
+    // повторный выбор текущего значения не должен создавать лишнюю команду.
+    const priority =
+      session.priorityDraft !== null && session.priorityDraft !== currentTask.priority
+        ? session.priorityDraft
+        : null;
+    let input: TaskUpdateInput | null = null;
 
     if (session.field === "title") {
       const title = session.draft.trim();
 
       if (title.length === 0) {
         setInlineError("Укажите название задачи");
-        return;
+        return false;
       }
 
-      if (title === session.initial) {
-        setInlineSession(null);
-        setInlineError(null);
-        return;
+      if (title !== session.initial || priority !== null) {
+        // Строго partial-команда: только изменённое поле, id и зафиксированная
+        // при открытии редактора версия. Остальные поля не отправляются.
+        input = { id: session.taskId, expectedVersion: session.expectedVersion, title };
       }
-
-      // Строго partial-команда: только изменённое поле, id и зафиксированная
-      // при открытии редактора версия. Остальные поля не отправляются.
-      input = { id: session.taskId, expectedVersion: session.expectedVersion, title };
-    } else {
-      if (session.draft === session.initial) {
-        setInlineSession(null);
-        setInlineError(null);
-        return;
-      }
-
+    } else if (session.draft !== session.initial || priority !== null) {
       input = {
         id: session.taskId,
         expectedVersion: session.expectedVersion,
@@ -832,69 +859,82 @@ export function TaskOverlay({
       };
     }
 
+    if (input === null) {
+      // Нечего отправлять: сессия закрывается без команды.
+      setInlineSession((current) =>
+        current !== null && current.taskId === session.taskId ? null : current,
+      );
+      setInlineError(null);
+      return true;
+    }
+
+    if (priority !== null) {
+      input = { ...input, priority };
+    }
+
     setInlineError(null);
 
     const pendingId = beginPendingEdit("inline");
+    const hasPriorityDraft = priority !== null;
 
-    try {
-      await runCommand(
-        async (token) => {
-          await invokeJson(invoke, TASKS_COMMAND_IDS.taskUpdate, input as unknown as JsonValue);
+    return (async (): Promise<boolean> => {
+      try {
+        return await runCommand(
+          async (token) => {
+            await invokeJson(invoke, TASKS_COMMAND_IDS.taskUpdate, input as unknown as JsonValue);
 
-          if (generationRef.current === token.generation) {
-            setInlineSession((current) =>
-              current !== null && current.taskId === session.taskId ? null : current,
-            );
-          }
-        },
-        { conflictInlineTaskId: session.taskId },
-      );
-    } finally {
-      endPendingEdit(pendingId);
-    }
+            if (generationRef.current === token.generation) {
+              setInlineSession((current) =>
+                current !== null && current.taskId === session.taskId ? null : current,
+              );
+            }
+          },
+          // Конфликт combined-черновика сохраняет и текст, и выбранный
+          // приоритет: пользователь видит stale и повторяет сохранение
+          // вручную. Повторной команды автоматически не будет.
+          hasPriorityDraft ? {} : { conflictInlineTaskId: session.taskId },
+        );
+      } finally {
+        endPendingEdit(pendingId);
+      }
+    })();
   };
 
   /**
-   * Атомарно сохраняет изменённое inline-поле и выбранный приоритет.
+   * Запускает единственный inline-save.
    *
-   * После правки title/description пользователь открывает select приоритета
-   * первым жестом. Отдельный inline-autosave на pointerdown поставил бы
-   * `busy` и отключил select до выбора, поэтому обе правки уходят одной
-   * partial-командой с версией, зафиксированной при открытии редактора.
+   * Повторный blur или переход к другой карточке получает уже идущий Promise
+   * и не отправляет вторую команду.
    */
-  const saveInlineWithPriority = async (
-    patch: Pick<TaskUpdateInput, "title" | "descriptionMarkdown">,
-    priority: TaskPriority,
-    session: InlineEditSession,
-  ): Promise<void> => {
-    if (busyRef.current) {
-      return;
+  const flushInlineSave = (sessionOverride?: InlineEditSession): Promise<boolean> => {
+    const inFlight = inlineSavePromiseRef.current;
+
+    if (inFlight !== null) {
+      return inFlight;
     }
 
-    const input: TaskUpdateInput = {
-      id: session.taskId,
-      expectedVersion: session.expectedVersion,
-      ...patch,
-      priority,
+    const result = saveInlineEditInternal(sessionOverride);
+
+    // Синхронные ветки (нет изменений, невалидный заголовок) не должны
+    // оставлять в ref уже завершённый Promise и блокировать следующий save.
+    if (typeof result === "boolean") {
+      return Promise.resolve(result);
+    }
+
+    inlineSavePromiseRef.current = result;
+    const release = (): void => {
+      if (inlineSavePromiseRef.current === result) {
+        inlineSavePromiseRef.current = null;
+      }
     };
 
-    setInlineError(null);
+    void result.then(release, release);
 
-    const pendingId = beginPendingEdit("inline");
+    return result;
+  };
 
-    try {
-      await runCommand(async (token) => {
-        await invokeJson(invoke, TASKS_COMMAND_IDS.taskUpdate, input as unknown as JsonValue);
-
-        if (generationRef.current === token.generation) {
-          setInlineSession((current) =>
-            current !== null && current.taskId === session.taskId ? null : current,
-          );
-        }
-      });
-    } finally {
-      endPendingEdit(pendingId);
-    }
+  const saveInlineEdit = (): void => {
+    void flushInlineSave();
   };
 
   const updateTask = async (
@@ -963,35 +1003,36 @@ export function TaskOverlay({
   };
 
   const changePriority = (priority: TaskPriority): void => {
-    if (currentTask === null) {
+    if (currentTask === null || busyRef.current) {
       return;
     }
 
     const session = activeInlineSession;
 
     if (session !== null && inlineValueChanged(session)) {
-      if (session.field === "title") {
-        const title = session.draft.trim();
+      const nextSession: InlineEditSession = { ...session, priorityDraft: priority };
 
-        // Невалидный заголовок нельзя отправить вместе с приоритетом, а
-        // отдельная priority-команда оставила бы dirty inline со старой
-        // версией и самонаведённый конфликт. Черновик и приоритет остаются
-        // несохранёнными до исправления заголовка.
-        if (title.length === 0) {
-          setInlineError("Укажите название задачи");
-          return;
-        }
+      // Сначала фиксируем выбор локально: он должен остаться видимым даже при
+      // пустом заголовке, ошибке сервера или конфликте версий.
+      setInlineSession((current) =>
+        current !== null && current.taskId === session.taskId ? nextSession : current,
+      );
 
-        void saveInlineWithPriority({ title }, priority, session);
+      // Невалидный заголовок нельзя отправить вместе с приоритетом, а
+      // отдельная priority-команда оставила бы dirty inline со старой
+      // версией и самонаведённый конфликт. Черновик и приоритет остаются
+      // несохранёнными до исправления заголовка.
+      if (session.field === "title" && session.draft.trim().length === 0) {
+        setInlineError("Укажите название задачи");
         return;
       }
 
-      void saveInlineWithPriority({ descriptionMarkdown: session.draft }, priority, session);
+      void flushInlineSave(nextSession);
       return;
     }
 
     if (session !== null) {
-      // Редактор открыт без изменений: приоритет сохраняется обычной
+      // Редактор открыт без текстовых изменений: приоритет сохраняется обычной
       // командой, а пустая inline-сессия закрывается.
       setInlineSession(null);
       setInlineError(null);
@@ -1029,13 +1070,30 @@ export function TaskOverlay({
   };
 
   const openTask = (nextTaskId: string): void => {
-    pendingEditRef.current = null;
-    setCloseConfirm(false);
-    setInlineSession(null);
-    setInlineError(null);
-    setQuickState(null);
-    quickBaselineRef.current = null;
-    updateKanbanQuery({ taskId: nextTaskId });
+    const navigate = (): void => {
+      pendingEditRef.current = null;
+      setCloseConfirm(false);
+      setInlineSession(null);
+      setInlineError(null);
+      setQuickState(null);
+      quickBaselineRef.current = null;
+      updateKanbanQuery({ taskId: nextTaskId });
+    };
+
+    const session = activeInlineSession;
+
+    if (currentTask === null || session === null || !inlineSessionDirty(session, currentTask)) {
+      navigate();
+      return;
+    }
+
+    // Грязный inline-черновик нельзя потерять при A→B: сначала успешный
+    // autosave (или уже идущий save), затем смена выбранной карточки.
+    void flushInlineSave(session).then((saved) => {
+      if (saved) {
+        navigate();
+      }
+    });
   };
 
   const createSubtask = async (draft: SubtaskDraft): Promise<boolean> => {
