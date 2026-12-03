@@ -2650,13 +2650,14 @@ test.describe("канбан в production shell", () => {
 
     test("поддерживает несколько Done-колонок и проставляет completedAt", async ({ page }) => {
       const projectTitle = uniqueTitle("Проект двух Done");
+      const taskTitle = uniqueTitle("Задача в Done 2");
 
       await openTaskList(page);
       await createProject(page, projectTitle);
 
       const taskId = await createTask(page, {
         projectTitle,
-        title: uniqueTitle("Задача в Done 2"),
+        title: taskTitle,
         status: "todo",
       });
 
@@ -2676,6 +2677,35 @@ test.describe("канбан в production shell", () => {
       await expect(details).toBeVisible();
       await expect(page.getByTestId("kanban-modal-completed")).toBeVisible();
       await expect(page.getByTestId("kanban-modal-status")).toHaveText("Done 2");
+
+      const completedBeforeReload =
+        (await page.getByTestId("kanban-modal-completed").textContent()) ?? "";
+
+      expect(completedBeforeReload).toMatch(/^Завершено: \d{2}\.\d{2}\.\d{4}$/u);
+
+      await closeCardModalWithDiscard(page);
+
+      await page.reload();
+      await expect(page.getByTestId("kanban-view")).toBeVisible();
+      await filterByProject(page, projectTitle);
+
+      // Задача остаётся в дополнительной Done-колонке после reload.
+      await expect(
+        page.locator(`[data-kanban-column-id="${doneId}"]`).getByTestId(`kanban-card-${taskId}`),
+      ).toBeVisible();
+
+      // Query может восстановить открытую задачу сам; иначе открываем её тем
+      // же публичным путём, что и до reload.
+      if ((await page.getByTestId("kanban-details").count()) === 0) {
+        await openCardModal(page, taskId, taskTitle);
+      } else {
+        await expect(page.getByTestId("kanban-modal-title")).toHaveText(taskTitle);
+      }
+
+      await expect(page.getByTestId("kanban-details")).toBeVisible();
+      await expect(page.getByTestId("kanban-modal-status")).toHaveText("Done 2");
+      await expect(page.getByTestId("kanban-modal-completed")).toBeVisible();
+      await expect(page.getByTestId("kanban-modal-completed")).toHaveText(completedBeforeReload);
     });
 
     test("legacy Backlog материализуется публичным legacy status и виден на доске", async ({
