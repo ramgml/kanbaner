@@ -1,6 +1,6 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 import {
   getCardDisplaySnapshot,
@@ -10,14 +10,16 @@ import {
 } from "../card-display.ts";
 
 /**
- * Настройки полей карточки с синхронизацией между вкладками и стабильным
- * snapshot-ом. Server snapshot совпадает с defaults, чтобы hydration не
- * зависела от localStorage.
+ * Настройки полей карточки проекта с синхронизацией между вкладками и
+ * стабильным per-project snapshot-ом. Server snapshot совпадает с defaults,
+ * чтобы hydration не зависела от localStorage.
  */
-export function useCardDisplay(): CardDisplaySettings {
-  return useSyncExternalStore(
-    subscribeCardDisplay,
-    getCardDisplaySnapshot,
-    getServerCardDisplaySnapshot,
+export function useCardDisplay(projectId: string): CardDisplaySettings {
+  const subscribe = useCallback(
+    (listener: () => void) => subscribeCardDisplay(projectId, listener),
+    [projectId],
   );
+  const getSnapshot = useCallback(() => getCardDisplaySnapshot(projectId), [projectId]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getServerCardDisplaySnapshot);
 }

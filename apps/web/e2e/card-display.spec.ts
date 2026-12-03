@@ -187,7 +187,7 @@ test.afterAll(async () => {
   }
 });
 
-test.describe("настройки полей карточки", () => {
+test.describe("настройки отображения карточек проекта", () => {
   test.describe.configure({ timeout: 240_000 });
 
   let sequence = 0;
@@ -202,10 +202,13 @@ test.describe("настройки полей карточки", () => {
     await page.goto(`${baseUrl}${pathname}`);
   }
 
-  async function createProject(page: Page, title: string): Promise<void> {
+  async function createProject(page: Page, title: string): Promise<string> {
     await go(page, "/view/tasks");
     await expect(page.getByTestId("task-list-view")).toBeVisible();
     await expect(page.getByTestId("task-list-projects-loading")).toHaveText("Проекты загружены");
+
+    const beforeProjectId = new URL(page.url()).searchParams.get("project");
+
     await page.getByTestId("create-project-button").click();
 
     const form = page.getByTestId("project-form");
@@ -214,11 +217,34 @@ test.describe("настройки полей карточки", () => {
     await form.getByLabel("Название проекта", { exact: true }).fill(title);
     await form.getByRole("button", { name: "Создать проект" }).click();
     await expect(form).toHaveCount(0);
-    await expect(page).toHaveURL(/[?&]project=/u);
+    // URL может уже содержать project= предыдущего проекта: дожидаемся именно
+    // нового id, иначе следующий шаг прочитает чужой проект.
+    await expect
+      .poll(() => new URL(page.url()).searchParams.get("project"))
+      .not.toBe(beforeProjectId);
     await expect(page.getByTestId("create-task-button")).toBeEnabled();
+
+    const projectId = new URL(page.url()).searchParams.get("project");
+
+    expect(projectId).not.toBeNull();
+
+    return projectId as string;
   }
 
   async function createTask(page: Page, title: string): Promise<string> {
+    if (new URL(page.url()).searchParams.has("task")) {
+      const desktop = page.getByTestId("task-details-desktop");
+
+      if ((await desktop.count()) > 0 && (await desktop.isVisible())) {
+        await desktop.getByRole("button", { name: "Закрыть детали" }).click();
+      } else {
+        await page
+          .getByTestId("task-details-mobile")
+          .getByRole("button", { name: "Закрыть детали" })
+          .click();
+      }
+    }
+
     await page.getByTestId("create-task-button").click();
 
     const input = page.getByTestId("task-list-create-input");
@@ -236,8 +262,8 @@ test.describe("настройки полей карточки", () => {
     return taskId as string;
   }
 
-  async function openKanban(page: Page, projectTitle: string): Promise<void> {
-    await go(page, "/view/kanban");
+  async function openKanban(page: Page, projectId: string, projectTitle: string): Promise<void> {
+    await go(page, `/view/kanban?project=${projectId}`);
     await expect(page.getByTestId("kanban-view")).toBeVisible();
     await expect(page.getByTestId("kanban-board-title")).toHaveText(projectTitle, {
       timeout: 30_000,
@@ -245,34 +271,60 @@ test.describe("настройки полей карточки", () => {
     await expect(page.getByTestId("kanban-columns")).toBeVisible();
   }
 
-  test("по умолчанию показывает приоритет, срок и подзадачи", async ({ page }) => {
+  async function openProjectSettings(page: Page): Promise<void> {
+    await page.getByTestId("project-settings-button").click();
+    await expect(page.getByTestId("project-settings-dialog")).toBeVisible();
+    await expect(page.getByTestId("project-settings-display")).toBeVisible();
+  }
+
+  async function closeProjectSettings(page: Page): Promise<void> {
+    await page.getByTestId("project-settings-close").click();
+    await expect(page.getByTestId("project-settings-dialog")).toHaveCount(0);
+  }
+
+  function displaySwitch(page: Page, key: string) {
+    return page.getByTestId(`project-settings-display-${key}`);
+  }
+
+  async function toggleDisplay(page: Page, key: string): Promise<void> {
+    await displaySwitch(page, key).click();
+  }
+
+  async function expectDisplay(page: Page, key: string, enabled: boolean): Promise<void> {
+    await expect(displaySwitch(page, key)).toHaveAttribute(
+      "aria-checked",
+      enabled ? "true" : "false",
+    );
+  }
+
+  async function storedProjectSettings(
+    page: Page,
+    projectId: string,
+  ): Promise<Record<string, boolean> | null> {
+    return page.evaluate((id) => {
+      const raw = window.localStorage.getItem(`kanbaner.ui.cardDisplay.${id}`);
+
+      return raw === null ? null : (JSON.parse(raw) as Record<string, boolean>);
+    }, projectId);
+  }
+
+  test("по умолчанию показывает иконки без видимого текста и галочку у правого нижнего края", async ({
+    page,
+  }) => {
     const projectTitle = uniqueTitle("Проект полей по умолчанию");
     const taskTitle = uniqueTitle("Карточка полей по умолчанию");
 
-    await createProject(page, projectTitle);
+    const projectId = await createProject(page, projectTitle);
     const taskId = await createTask(page, taskTitle);
+    // Средняя из трёх карточек: только у неё одновременно доступны и
+    // «В начало», и «В конец» (у первой disabled start, у последней — end).
+    const menuTaskId = await createTask(page, uniqueTitle("Вторая карточка полей"));
 
-    await openKanban(page, projectTitle);
+    await createTask(page, uniqueTitle("Третья карточка полей"));
 
-    await expect(page.getByTestId(`kanban-priority-${taskId}`)).toBeVisible();
-    await expect(page.getByTestId(`kanban-due-${taskId}`)).toBeVisible();
-    await expect(page.getByTestId(`kanban-subtasks-${taskId}`)).toBeVisible();
-    await expect(page.getByTestId(`kanban-card-metadata-${taskId}`)).toBeVisible();
-  });
+    await openKanban(page, projectId, projectTitle);
 
-  test("скрывает и возвращает поля независимо, применяет сразу и переживает reload", async ({
-    page,
-    context,
-  }) => {
-    const projectTitle = uniqueTitle("Проект настроек карточки");
-    const taskTitle = uniqueTitle("Карточка настроек полей");
-
-    await createProject(page, projectTitle);
-    const taskId = await createTask(page, taskTitle);
-
-    await openKanban(page, projectTitle);
-
-    const boardUrl = page.url();
+    const card = page.getByTestId(`kanban-card-${taskId}`);
     const priority = page.getByTestId(`kanban-priority-${taskId}`);
     const due = page.getByTestId(`kanban-due-${taskId}`);
     const subtasks = page.getByTestId(`kanban-subtasks-${taskId}`);
@@ -281,57 +333,317 @@ test.describe("настройки полей карточки", () => {
     await expect(priority).toBeVisible();
     await expect(due).toBeVisible();
     await expect(subtasks).toBeVisible();
-
-    const settings = await context.newPage();
-
-    await go(settings, "/settings");
-
-    const prioritySwitch = settings.getByRole("switch", { name: "Приоритет" });
-    const dueSwitch = settings.getByRole("switch", { name: "Срок" });
-    const subtasksSwitch = settings.getByRole("switch", { name: "Подзадачи" });
-
-    await expect(prioritySwitch).toBeChecked();
-    await expect(dueSwitch).toBeChecked();
-    await expect(subtasksSwitch).toBeChecked();
-
-    // Другая вкладка меняет localStorage: доска обновляется без reload.
-    await prioritySwitch.click();
-    await expect(prioritySwitch).not.toBeChecked();
-    await expect(priority).toHaveCount(0);
-    await expect(due).toBeVisible();
-    await expect(subtasks).toBeVisible();
     await expect(metadata).toBeVisible();
 
-    await dueSwitch.click();
-    await expect(due).toHaveCount(0);
-    await expect(subtasks).toBeVisible();
+    // Полные значения доступны как hint и accessible name, но не как текст.
+    await expect(priority).toHaveAttribute("role", "img");
+    await expect(priority).toHaveAttribute("aria-label", /^Приоритет: /u);
+    await expect(priority).toHaveAttribute("title", /^Приоритет: /u);
+    await expect(due).toHaveAttribute("aria-label", /^Срок/u);
+    await expect(subtasks).toHaveAttribute("aria-label", /^Подзадачи: /u);
+    await expect(metadata).toHaveText("");
 
-    await subtasksSwitch.click();
-    await expect(subtasks).toHaveCount(0);
-    await expect(metadata).toHaveCount(0);
+    // Галочка — обычный footer, а не absolute-наезд на контент.
+    const footer = page.getByTestId(`kanban-card-footer-${taskId}`);
+    const target = page.getByTestId(`kanban-bulk-check-target-${taskId}`);
+    const input = page.getByTestId(`kanban-bulk-check-${taskId}`);
 
-    // Приоритет можно вернуть независимо: обёртка появляется снова.
-    await prioritySwitch.click();
-    await expect(priority).toBeVisible();
-    await expect(due).toHaveCount(0);
-    await expect(subtasks).toHaveCount(0);
-    await expect(metadata).toBeVisible();
+    await expect(footer).toBeVisible();
+    await expect(input).toBeVisible();
+    await expect(input).not.toBeChecked();
 
-    // Полоса приоритета остаётся частью карточки, скрывается только поле.
-    const card = page.getByTestId(`kanban-card-${taskId}`);
+    const cardBox = await card.boundingBox();
+    const footerBox = await footer.boundingBox();
+    const targetBox = await target.boundingBox();
+    const inputBox = await input.boundingBox();
+    const metadataBox = await metadata.boundingBox();
+    const titleBox = await page.getByTestId(`kanban-open-${taskId}`).boundingBox();
 
-    await expect(card).toHaveCSS("border-left-width", "3px");
+    expect(cardBox).not.toBeNull();
+    expect(footerBox).not.toBeNull();
+    expect(targetBox).not.toBeNull();
+    expect(inputBox).not.toBeNull();
+    expect(metadataBox).not.toBeNull();
+    expect(titleBox).not.toBeNull();
 
-    await page.goto(boardUrl);
-    await expect(page.getByTestId(`kanban-priority-${taskId}`)).toBeVisible();
+    // 40 px target и 20 px checkbox.
+    expect(targetBox?.width ?? 0).toBeGreaterThanOrEqual(40);
+    expect(targetBox?.height ?? 0).toBeGreaterThanOrEqual(40);
+    expect(inputBox?.width ?? 0).toBeCloseTo(20, 0);
+    expect(inputBox?.height ?? 0).toBeCloseTo(20, 0);
+
+    // Нижняя правая граница карточки, без перекрытия метаданных и заголовка.
+    expect(
+      (cardBox?.x ?? 0) + (cardBox?.width ?? 0) - ((targetBox?.x ?? 0) + (targetBox?.width ?? 0)),
+    ).toBeLessThanOrEqual(12);
+    expect(
+      (cardBox?.y ?? 0) + (cardBox?.height ?? 0) - ((targetBox?.y ?? 0) + (targetBox?.height ?? 0)),
+    ).toBeLessThanOrEqual(12);
+    expect(footerBox?.y ?? 0).toBeGreaterThanOrEqual(
+      (metadataBox?.y ?? 0) + (metadataBox?.height ?? 0) - 1,
+    );
+    expect(footerBox?.y ?? 0).toBeGreaterThanOrEqual(
+      (titleBox?.y ?? 0) + (titleBox?.height ?? 0) - 1,
+    );
+
+    // Меню из ровно трёх пунктов в заданном порядке, destructive последним.
+    // Проверяем карточку, у которой доступны оба reorder-пункта.
+    const trigger = page.getByTestId(`kanban-menu-${menuTaskId}`);
+    const menu = page.getByTestId(`kanban-card-menu-${menuTaskId}`);
+
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(menu).toBeVisible();
+    await expect(menu.getByRole("menuitem")).toHaveText(["В начало", "В конец", "Удалить"]);
+
+    const menuBox = await menu.boundingBox();
+    const viewport = page.viewportSize();
+
+    expect(menuBox).not.toBeNull();
+    expect(menuBox?.x ?? -1).toBeGreaterThanOrEqual(0);
+    expect(menuBox?.y ?? -1).toBeGreaterThanOrEqual(0);
+    expect((menuBox?.x ?? 0) + (menuBox?.width ?? 0)).toBeLessThanOrEqual(
+      (viewport?.width ?? 0) + 0.5,
+    );
+    expect((menuBox?.y ?? 0) + (menuBox?.height ?? 0)).toBeLessThanOrEqual(
+      (viewport?.height ?? 0) + 0.5,
+    );
+
+    // Клавиатура: первый доступный пункт, стрелки, End/Home и Escape с
+    // возвратом фокуса. «Удалить» — последний пункт меню.
+    await expect(menu.getByRole("menuitem", { name: "В начало" })).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(menu.getByRole("menuitem", { name: "В конец" })).toBeFocused();
+    await page.keyboard.press("ArrowUp");
+    await expect(menu.getByRole("menuitem", { name: "В начало" })).toBeFocused();
+    await page.keyboard.press("End");
+    await expect(menu.getByRole("menuitem", { name: "Удалить" })).toBeFocused();
+    await page.keyboard.press("Home");
+    await expect(menu.getByRole("menuitem", { name: "В начало" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+  });
+
+  test("держит галочку у правого нижнего края на мобильном viewport", async ({ page }) => {
+    const projectTitle = uniqueTitle("Проект мобильной карточки");
+    const taskTitle = uniqueTitle("Мобильная карточка");
+
+    const projectId = await createProject(page, projectTitle);
+    const taskId = await createTask(page, taskTitle);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openKanban(page, projectId, projectTitle);
+
+    const cardBox = await page.getByTestId(`kanban-card-${taskId}`).boundingBox();
+    const targetBox = await page.getByTestId(`kanban-bulk-check-target-${taskId}`).boundingBox();
+    const metadataBox = await page.getByTestId(`kanban-card-metadata-${taskId}`).boundingBox();
+
+    expect(cardBox).not.toBeNull();
+    expect(targetBox).not.toBeNull();
+    expect(metadataBox).not.toBeNull();
+    expect(targetBox?.width ?? 0).toBeGreaterThanOrEqual(40);
+    expect(targetBox?.height ?? 0).toBeGreaterThanOrEqual(40);
+    expect(
+      (cardBox?.x ?? 0) + (cardBox?.width ?? 0) - ((targetBox?.x ?? 0) + (targetBox?.width ?? 0)),
+    ).toBeLessThanOrEqual(12);
+    expect(
+      (cardBox?.y ?? 0) + (cardBox?.height ?? 0) - ((targetBox?.y ?? 0) + (targetBox?.height ?? 0)),
+    ).toBeLessThanOrEqual(12);
+    expect(targetBox?.y ?? 0).toBeGreaterThanOrEqual(
+      (metadataBox?.y ?? 0) + (metadataBox?.height ?? 0) - 1,
+    );
+  });
+
+  test("настройки независимы по проектам и переживают reload без смешивания A → B → A", async ({
+    page,
+  }) => {
+    const firstProjectTitle = uniqueTitle("Проект настроек A");
+    const firstTaskTitle = uniqueTitle("Карточка A");
+    const firstProjectId = await createProject(page, firstProjectTitle);
+    const firstTaskId = await createTask(page, firstTaskTitle);
+
+    await openKanban(page, firstProjectId, firstProjectTitle);
+    await openProjectSettings(page);
+    await expectDisplay(page, "priority", true);
+    await expectDisplay(page, "due", true);
+    await expectDisplay(page, "subtasks", true);
+    await expectDisplay(page, "showCheckbox", true);
+
+    await toggleDisplay(page, "priority");
+    await expectDisplay(page, "priority", false);
+    await closeProjectSettings(page);
+    await expect(page.getByTestId(`kanban-priority-${firstTaskId}`)).toHaveCount(0);
+    await expect(page.getByTestId(`kanban-due-${firstTaskId}`)).toBeVisible();
+    expect(await storedProjectSettings(page, firstProjectId)).toMatchObject({
+      priority: false,
+      due: true,
+      subtasks: true,
+      showCheckbox: true,
+    });
+
+    const secondProjectTitle = uniqueTitle("Проект настроек B");
+    const secondTaskTitle = uniqueTitle("Карточка B");
+    const secondProjectId = await createProject(page, secondProjectTitle);
+    const secondTaskId = await createTask(page, secondTaskTitle);
+
+    await openKanban(page, secondProjectId, secondProjectTitle);
+    await openProjectSettings(page);
+    // Второй проект не получил настройки первого.
+    await expectDisplay(page, "priority", true);
+    await expectDisplay(page, "due", true);
+    await toggleDisplay(page, "due");
+    await expectDisplay(page, "due", false);
+    await closeProjectSettings(page);
+    await expect(page.getByTestId(`kanban-priority-${secondTaskId}`)).toBeVisible();
+    await expect(page.getByTestId(`kanban-due-${secondTaskId}`)).toHaveCount(0);
+    expect(await storedProjectSettings(page, secondProjectId)).toMatchObject({ due: false });
+
+    // Возврат к A сохраняет только её значения.
+    await openKanban(page, firstProjectId, firstProjectTitle);
+    await openProjectSettings(page);
+    await expectDisplay(page, "priority", false);
+    await expectDisplay(page, "due", true);
+    await expectDisplay(page, "subtasks", true);
+    await closeProjectSettings(page);
+    await expect(page.getByTestId(`kanban-priority-${firstTaskId}`)).toHaveCount(0);
+    await expect(page.getByTestId(`kanban-due-${firstTaskId}`)).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByTestId("kanban-view")).toBeVisible();
+    await expect(page.getByTestId(`kanban-priority-${firstTaskId}`)).toHaveCount(0);
+    await expect(page.getByTestId(`kanban-due-${firstTaskId}`)).toBeVisible();
+
+    await openKanban(page, secondProjectId, secondProjectTitle);
+    await expect(page.getByTestId(`kanban-priority-${secondTaskId}`)).toBeVisible();
+    await expect(page.getByTestId(`kanban-due-${secondTaskId}`)).toHaveCount(0);
+  });
+
+  test("legacy-значение работает как fallback до первой проектной записи", async ({ page }) => {
+    const projectTitle = uniqueTitle("Проект legacy настроек");
+    const taskTitle = uniqueTitle("Карточка legacy");
+
+    const projectId = await createProject(page, projectTitle);
+    const taskId = await createTask(page, taskTitle);
+
+    await page.evaluate(() => {
+      window.localStorage.setItem(
+        "kanbaner.ui.cardDisplay",
+        JSON.stringify({ priority: false, due: true, subtasks: true }),
+      );
+    });
+
+    await openKanban(page, projectId, projectTitle);
+    await expect(page.getByTestId(`kanban-priority-${taskId}`)).toHaveCount(0);
+    await expect(page.getByTestId(`kanban-due-${taskId}`)).toBeVisible();
+
+    await openProjectSettings(page);
+    await expectDisplay(page, "priority", false);
+    // Legacy не содержит showCheckbox: нормализуется как включённая.
+    await expectDisplay(page, "showCheckbox", true);
+
+    await toggleDisplay(page, "due");
+    await expectDisplay(page, "due", false);
+    await closeProjectSettings(page);
+
+    expect(await storedProjectSettings(page, projectId)).toMatchObject({
+      priority: false,
+      due: false,
+    });
+    expect(
+      await page.evaluate(() =>
+        JSON.parse(window.localStorage.getItem("kanbaner.ui.cardDisplay") ?? "{}"),
+      ),
+    ).toMatchObject({ priority: false, due: true });
+
+    await page.reload();
+    await expect(page.getByTestId(`kanban-priority-${taskId}`)).toHaveCount(0);
     await expect(page.getByTestId(`kanban-due-${taskId}`)).toHaveCount(0);
-    await expect(page.getByTestId(`kanban-subtasks-${taskId}`)).toHaveCount(0);
+  });
 
-    await settings.reload();
-    await expect(settings.getByRole("switch", { name: "Приоритет" })).toBeChecked();
-    await expect(settings.getByRole("switch", { name: "Срок" })).not.toBeChecked();
-    await expect(settings.getByRole("switch", { name: "Подзадачи" })).not.toBeChecked();
+  test("выключение галочки очищает выбор, скрывает bulk bar и запрещает новый выбор", async ({
+    page,
+  }) => {
+    const projectTitle = uniqueTitle("Проект галочки выбора");
+    const taskTitle = uniqueTitle("Карточка выбора");
+    const projectId = await createProject(page, projectTitle);
+    const taskId = await createTask(page, taskTitle);
 
-    await settings.close();
+    await openKanban(page, projectId, projectTitle);
+
+    const checkbox = page.getByTestId(`kanban-bulk-check-${taskId}`);
+
+    await expect(checkbox).toBeVisible();
+    await checkbox.click();
+    await expect(checkbox).toBeChecked();
+    await expect(page.getByTestId("kanban-bulk-count")).toHaveText("Выбрано 1");
+
+    await openProjectSettings(page);
+    await toggleDisplay(page, "showCheckbox");
+    await expectDisplay(page, "showCheckbox", false);
+    await closeProjectSettings(page);
+
+    await expect(page.getByTestId(`kanban-card-footer-${taskId}`)).toHaveCount(0);
+    await expect(checkbox).toHaveCount(0);
+    await expect(page.getByTestId("kanban-bulk-bar")).toHaveCount(0);
+
+    // Повторное включение начинает выбор с нуля.
+    await openProjectSettings(page);
+    await toggleDisplay(page, "showCheckbox");
+    await expectDisplay(page, "showCheckbox", true);
+    await closeProjectSettings(page);
+
+    await expect(checkbox).toBeVisible();
+    await expect(checkbox).not.toBeChecked();
+    await expect(page.getByTestId("kanban-bulk-bar")).toHaveCount(0);
+
+    await checkbox.click();
+    await expect(checkbox).toBeChecked();
+    await expect(page.getByTestId("kanban-bulk-count")).toHaveText("Выбрано 1");
+  });
+
+  test("другая вкладка меняет настройки проекта, а legacy-событие не переопределяет override", async ({
+    page,
+    context,
+  }) => {
+    const projectTitle = uniqueTitle("Проект синхронизации");
+    const taskTitle = uniqueTitle("Карточка синхронизации");
+    const projectId = await createProject(page, projectTitle);
+    const taskId = await createTask(page, taskTitle);
+
+    await openKanban(page, projectId, projectTitle);
+    await expect(page.getByTestId(`kanban-priority-${taskId}`)).toBeVisible();
+
+    const second = await context.newPage();
+
+    await openKanban(second, projectId, projectTitle);
+    await openProjectSettings(second);
+    await toggleDisplay(second, "priority");
+    await expectDisplay(second, "priority", false);
+    await closeProjectSettings(second);
+
+    // storage event первой вкладки применяет значение без reload.
+    await expect(page.getByTestId(`kanban-priority-${taskId}`)).toHaveCount(0);
+    await expect(second.getByTestId(`kanban-priority-${taskId}`)).toHaveCount(0);
+
+    // У проекта уже есть собственная запись: legacy-ключ не должен её менять.
+    await second.evaluate(() => {
+      window.localStorage.setItem(
+        "kanbaner.ui.cardDisplay",
+        JSON.stringify({ priority: true, due: false, subtasks: false }),
+      );
+    });
+
+    await page.waitForTimeout(200);
+    await expect(page.getByTestId(`kanban-priority-${taskId}`)).toHaveCount(0);
+    await expect(page.getByTestId(`kanban-due-${taskId}`)).toBeVisible();
+
+    // Возврат значения через настройки проекта снова синхронизирует вкладки.
+    await openProjectSettings(second);
+    await toggleDisplay(second, "priority");
+    await closeProjectSettings(second);
+    await expect(page.getByTestId(`kanban-priority-${taskId}`)).toBeVisible();
+
+    await second.close();
   });
 });
