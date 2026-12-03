@@ -648,10 +648,12 @@ export function KanbanView({
   const cardDeleteRequestRef = useRef(0);
   const cardDeleteFocusRef = useRef<CardDeleteFocusInfo | null>(null);
   /**
-   * `null` — повторное удаление разрешено. Непустая строка блокирует
-   * open/confirm до успешной полной перечитки и не смешивается с `error`.
+   * Блокировка удаления хранится по `projectId`: возврат в проект
+   * восстанавливает её, пока именно этот проект не перечитан полностью.
+   * Отсутствие записи — повторное удаление разрешено. Смена проекта и
+   * generation не очищают чужие записи.
    */
-  const cardDeleteRefreshErrorRef = useRef<string | null>(null);
+  const cardDeleteRefreshErrorsRef = useRef<Map<string, string>>(new Map());
 
   effectiveProjectIdRef.current = effectiveProjectId;
 
@@ -1186,10 +1188,14 @@ export function KanbanView({
       }
 
       // Ошибка удаления снимается только фактической успешной перечиткой и
-      // только своя: общая `error` другой операции остаётся нетронутой.
-      if (cardDeleteRefreshErrorRef.current !== null && refreshComplete) {
-        cardDeleteRefreshErrorRef.current = null;
-        setCardDeleteRefreshError(null);
+      // только своя: applied reload проекта снимает его запись, а общая
+      // `error` другой операции остаётся нетронутой.
+      if (refreshComplete && cardDeleteRefreshErrorsRef.current.has(filters.projectId)) {
+        cardDeleteRefreshErrorsRef.current.delete(filters.projectId);
+
+        if (effectiveProjectIdRef.current === filters.projectId) {
+          setCardDeleteRefreshError(null);
+        }
       }
 
       return refreshComplete ? "applied" : "failed";
@@ -1323,8 +1329,7 @@ export function KanbanView({
     cardDeleteRequestRef.current += 1;
     cardDeleteGuardRef.current = false;
     cardDeleteFocusRef.current = null;
-    cardDeleteRefreshErrorRef.current = null;
-    setCardDeleteRefreshError(null);
+    setCardDeleteRefreshError(cardDeleteRefreshErrorsRef.current.get(effectiveProjectId) ?? null);
     setCardDeleteTarget(null);
     setCardDeleteError(null);
     setCardDeleteSubmitting(false);
@@ -1356,7 +1361,6 @@ export function KanbanView({
       cardDeleteRequestRef.current += 1;
       cardDeleteGuardRef.current = false;
       cardDeleteFocusRef.current = null;
-      cardDeleteRefreshErrorRef.current = null;
     },
     [],
   );
@@ -1861,15 +1865,29 @@ export function KanbanView({
     });
   };
 
-  const setCardDeleteRefreshBlocked = (message: string | null): void => {
-    cardDeleteRefreshErrorRef.current = message;
-    setCardDeleteRefreshError(message);
+  const setCardDeleteRefreshBlocked = (projectId: string, message: string | null): void => {
+    if (message === null) {
+      cardDeleteRefreshErrorsRef.current.delete(projectId);
+    } else {
+      cardDeleteRefreshErrorsRef.current.set(projectId, message);
+    }
+
+    if (effectiveProjectIdRef.current === projectId) {
+      setCardDeleteRefreshError(message);
+    }
   };
 
   const openCardDelete = (task: Task): void => {
+    if (cardDeleteRefreshErrorsRef.current.has(effectiveProjectIdRef.current)) {
+      focusTarget(
+        document.querySelector<HTMLElement>('[data-testid="kanban-card-delete-refresh-error"]'),
+      );
+
+      return;
+    }
+
     if (
       cardDeleteGuardRef.current ||
-      cardDeleteRefreshErrorRef.current !== null ||
       pendingRef.current.has(task.id) ||
       task.projectId !== effectiveProjectIdRef.current
     ) {
@@ -1898,7 +1916,7 @@ export function KanbanView({
       task === null ||
       cardDeleteGuardRef.current ||
       cardDeleteSubmitting ||
-      cardDeleteRefreshErrorRef.current !== null
+      cardDeleteRefreshErrorsRef.current.has(task.projectId)
     ) {
       return;
     }
@@ -1963,6 +1981,7 @@ export function KanbanView({
         }
 
         setCardDeleteRefreshBlocked(
+          context.projectId,
           `Задача «${task.title}» удалена, но доску не удалось обновить. Перечитайте доску перед следующими действиями.`,
         );
       }
@@ -1987,6 +2006,7 @@ export function KanbanView({
         if (!isFreshReloadOutcome(refreshed)) {
           setColumnNotice(null);
           setCardDeleteRefreshBlocked(
+            context.projectId,
             "Задача уже изменена в другом месте, но обновить доску не удалось. Перечитайте доску и повторите удаление.",
           );
         } else {

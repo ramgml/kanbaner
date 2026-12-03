@@ -3683,6 +3683,180 @@ describe("удаление карточки из меню", () => {
     ]);
   });
 
+  it("сохраняет блокировку удаления при возврате в проект A до applied-перечитки", async () => {
+    const secondProject: Project = {
+      ...project,
+      id: "project-2",
+      title: "Проект два",
+    };
+    const board: FakeBoard = {
+      projects: [project, secondProject],
+      tasks: [
+        makeTask("a", { status: "todo", version: 1 }),
+        makeTask("b", { projectId: "project-2", status: "todo" }),
+      ],
+    };
+    let failTodoList = false;
+    let deferredColumnProject: string | null = null;
+    let deferredTaskProject: string | null = null;
+    const columnGate = deferred<null>();
+    const taskGate = deferred<null>();
+    const operations = renderBoard(board, {
+      "kanbaner.tasks.column.list": async (input) => {
+        const projectId = String(inputOf(input).projectId);
+
+        if (deferredColumnProject === projectId) {
+          await columnGate.promise;
+        }
+
+        const columns = boardColumns(board, projectId);
+
+        return ok({ items: [...columns], total: columns.length, nextOffset: null });
+      },
+      "kanbaner.tasks.task.list": async (input) => {
+        const values = inputOf(input);
+
+        if (deferredTaskProject === String(values.projectId)) {
+          await taskGate.promise;
+        }
+
+        if (failTodoList && values.columnId === columnIdFor("project-1", "todo")) {
+          return fail("INTERNAL", "task.list failed");
+        }
+
+        return listTasks(board, input);
+      },
+      [TASKS_COMMAND_IDS.taskDelete]: (input) => {
+        const values = inputOf(input);
+
+        if (values.expectedVersion === 1) {
+          failTodoList = true;
+          board.tasks = board.tasks.map((task) =>
+            task.id === "a" ? ({ ...task, version: 2 } as Task) : task,
+          );
+
+          return fail("VERSION_CONFLICT");
+        }
+
+        board.tasks = board.tasks.filter((task) => task.id !== String(values.id));
+
+        return ok({ deleted: true, deletedTasks: [{ id: String(values.id) }] });
+      },
+    });
+
+    act(() => {
+      updateKanbanQuery({ projectId: "project-1", taskId: null });
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    // Конфликт версий и неполная перечитка: A заблокирован, stale v1 больше
+    // не отправляется до полного applied.
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-card-delete-refresh-error")).toHaveTextContent(
+        "не удалось",
+      );
+    });
+    expect(screen.getByTestId("kanban-card-a")).toBeVisible();
+    expect(deleteCalls(operations)).toEqual([{ id: "a", expectedVersion: 1, confirm: true }]);
+
+    failTodoList = false;
+
+    // B стартует, но его column.list ещё не ответил: applied-перечитки B нет,
+    // поэтому данные A остаются на экране.
+    deferredColumnProject = "project-2";
+
+    act(() => {
+      updateKanbanQuery({ projectId: "project-2", taskId: null });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-refresh-error")).toBeNull();
+    });
+
+    // Возврат в A до ответа B: alert A восстанавливается из per-project guard,
+    // а cached A виден, хотя applied-перечитки A ещё нет.
+    deferredColumnProject = null;
+    deferredTaskProject = "project-1";
+
+    act(() => {
+      updateKanbanQuery({ projectId: "project-1", taskId: null });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-card-delete-refresh-error")).toHaveTextContent(
+        "не удалось",
+      );
+    });
+    expect(screen.getByTestId("kanban-card-a")).toBeVisible();
+
+    // До applied A повторный delete запрещён, stale expectedVersion не уходит.
+    openDelete("a");
+
+    expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    expect(deleteCalls(operations)).toHaveLength(1);
+    expect(screen.getByTestId("kanban-card-delete-refresh-error")).toHaveFocus();
+
+    // Поздний ответ B не снимает чужую блокировку A.
+    await act(async () => {
+      columnGate.resolve(null);
+      await columnGate.promise;
+    });
+
+    expect(screen.getByTestId("kanban-card-delete-refresh-error")).toBeVisible();
+    expect(deleteCalls(operations)).toHaveLength(1);
+
+    // В B блокировки A нет: удаление b доступно.
+    act(() => {
+      updateKanbanQuery({ projectId: "project-2", taskId: null });
+    });
+
+    await screen.findByTestId("kanban-card-b");
+    expect(screen.queryByTestId("kanban-card-delete-refresh-error")).toBeNull();
+
+    openDelete("b");
+    expect(screen.getByTestId("kanban-card-delete-dialog")).toBeVisible();
+    fireEvent.click(screen.getByTestId("kanban-card-delete-cancel"));
+    expect(screen.queryByTestId("kanban-card-delete-dialog")).toBeNull();
+    expect(deleteCalls(operations)).toHaveLength(1);
+
+    // Снова A: alert восстанавливается, applied-перечитки ещё нет (taskGate).
+    act(() => {
+      updateKanbanQuery({ projectId: "project-1", taskId: null });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-card-delete-refresh-error")).toBeVisible();
+    });
+
+    // Applied A снимает только свою блокировку и даёт свежую версию v2.
+    deferredTaskProject = null;
+
+    await act(async () => {
+      taskGate.resolve(null);
+      await taskGate.promise;
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-delete-refresh-error")).toBeNull();
+    });
+    await screen.findByTestId("kanban-card-a");
+
+    openDelete("a");
+    fireEvent.click(screen.getByTestId("kanban-card-delete-confirm"));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-card-a")).toBeNull();
+    });
+
+    expect(deleteCalls(operations)).toEqual([
+      { id: "a", expectedVersion: 1, confirm: true },
+      { id: "a", expectedVersion: 2, confirm: true },
+    ]);
+  });
+
   it("успешный retry удаления не стирает ошибку другой операции", async () => {
     const board: FakeBoard = {
       projects: [project],
