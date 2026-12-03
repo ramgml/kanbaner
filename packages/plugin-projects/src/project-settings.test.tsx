@@ -2119,7 +2119,7 @@ describe("Цвет доски в настройках", () => {
 
     // Dirty-состояние из-за несохранённого цвета требует подтверждения.
     fireEvent.keyDown(screen.getByTestId("project-settings-dialog"), { key: "Escape" });
-    expect(screen.getByTestId("project-settings-dirty-confirm")).toBeVisible();
+    expect(await screen.findByTestId("project-settings-dirty-confirm")).toBeVisible();
     fireEvent.click(screen.getByTestId("project-settings-dirty-keep"));
 
     fireEvent.click(screen.getByTestId("project-settings-color-red"));
