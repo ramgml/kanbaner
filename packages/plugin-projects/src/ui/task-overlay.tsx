@@ -1016,7 +1016,19 @@ export function TaskOverlay({
 
     const session = activeInlineSession;
 
-    if (session !== null && inlineValueChanged(session)) {
+    // Dirty определяется и текстом, и уже выбранным priorityDraft: после
+    // возврата текста к initial в сессии может остаться только приоритет.
+    if (session !== null && inlineSessionDirty(session, currentTask)) {
+      const textChanged = inlineValueChanged(session);
+
+      // Вернули серверный приоритет, а текст не менялся: локальный черновик
+      // очищается без no-op команды и без повышения версии.
+      if (!textChanged && priority === currentTask.priority) {
+        setInlineSession(null);
+        setInlineError(null);
+        return;
+      }
+
       const nextSession: InlineEditSession = { ...session, priorityDraft: priority };
 
       // Сначала фиксируем выбор локально: он должен остаться видимым даже при
@@ -1034,12 +1046,14 @@ export function TaskOverlay({
         return;
       }
 
+      // Strict-partial save отправит только реально изменённые поля:
+      // priority-only или текст без no-op приоритета.
       void flushInlineSave(nextSession);
       return;
     }
 
     if (session !== null) {
-      // Редактор открыт без текстовых изменений: приоритет сохраняется обычной
+      // Редактор открыт без изменений: приоритет сохраняется обычной
       // командой, а пустая inline-сессия закрывается.
       setInlineSession(null);
       setInlineError(null);

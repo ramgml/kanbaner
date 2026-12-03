@@ -1659,6 +1659,226 @@ describe("TaskOverlay Trello-модал", () => {
     });
   });
 
+  it("повторный выбор priority после сброса текста сохраняет low draft при второй ошибке", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { title: "Задача A", status: "todo" })],
+    };
+    let attempts = 0;
+    const operations = createOperations(board, {
+      "kanbaner.tasks.task.update": (input) => {
+        attempts += 1;
+
+        if (attempts <= 2) {
+          return fail("INTERNAL", "Сбой сохранения");
+        }
+
+        const values = inputOf(input);
+        const task = getTask(board, "a") as Task;
+        const updated: Task = {
+          ...task,
+          ...(typeof values.title === "string" ? { title: values.title } : {}),
+          ...(typeof values.priority === "string"
+            ? { priority: values.priority as Task["priority"] }
+            : {}),
+          version: task.version + 1,
+        };
+
+        board.tasks = board.tasks.map((candidate) =>
+          candidate.id === updated.id ? updated : candidate,
+        );
+
+        return ok({ task: updated, resource: {}, eventId: "event" });
+      },
+    });
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+    const priority = screen.getByTestId("kanban-modal-priority");
+
+    fireEvent.change(titleInput, { target: { value: "Черновик приоритета" } });
+    priority.focus();
+    fireEvent.pointerDown(priority);
+    fireEvent.blur(titleInput, { relatedTarget: priority });
+    fireEvent.change(priority, { target: { value: "high" } });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(priority).toBeEnabled();
+    });
+    expect(priority).toHaveValue("high");
+
+    // Текст возвращён к исходному: в сессии остаётся только priorityDraft.
+    fireEvent.change(screen.getByTestId("kanban-title-input"), {
+      target: { value: "Задача A" },
+    });
+    fireEvent.change(priority, { target: { value: "low" } });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(2);
+    });
+    expect(inputOf(updateCalls()[1]?.input ?? {})).toEqual({
+      id: "a",
+      expectedVersion: 1,
+      priority: "low",
+    });
+    await waitFor(() => {
+      expect(priority).toBeEnabled();
+    });
+
+    // Вторая ошибка не теряет редактор, low draft и dirty guard; третьей
+    // автоматической команды нет.
+    expect(screen.getByTestId("kanban-title-input")).toBeInTheDocument();
+    expect(priority).toHaveValue("low");
+    expect(updateCalls()).toHaveLength(2);
+
+    fireEvent.keyDown(screen.getByTestId("kanban-details"), { key: "Escape" });
+
+    expect(await screen.findByTestId("kanban-draft-confirm")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("kanban-draft-keep"));
+    fireEvent.keyDown(screen.getByTestId("kanban-title-input"), { key: "Enter" });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(3);
+    });
+    expect(inputOf(updateCalls()[2]?.input ?? {})).toEqual({
+      id: "a",
+      expectedVersion: 1,
+      priority: "low",
+    });
+    expect(board.tasks.find((task) => task.id === "a")).toMatchObject({
+      title: "Задача A",
+      priority: "low",
+    });
+  });
+
+  it("повторный VERSION_CONFLICT после сброса текста не теряет low draft", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { title: "Задача A", status: "todo" })],
+    };
+    const operations = createOperations(board, {
+      "kanbaner.tasks.task.update": () => fail("VERSION_CONFLICT"),
+    });
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+    const priority = screen.getByTestId("kanban-modal-priority");
+
+    fireEvent.change(titleInput, { target: { value: "Черновик конфликта" } });
+    priority.focus();
+    fireEvent.pointerDown(priority);
+    fireEvent.blur(titleInput, { relatedTarget: priority });
+    fireEvent.change(priority, { target: { value: "high" } });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(priority).toBeEnabled();
+    });
+
+    fireEvent.change(screen.getByTestId("kanban-title-input"), {
+      target: { value: "Задача A" },
+    });
+    fireEvent.change(priority, { target: { value: "low" } });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(2);
+    });
+    await waitFor(() => {
+      expect(priority).toBeEnabled();
+    });
+
+    // Combined-конфликт сохраняет сессию: low draft и dirty guard остаются,
+    // автоматической третьей команды нет.
+    expect(inputOf(updateCalls()[1]?.input ?? {})).toEqual({
+      id: "a",
+      expectedVersion: 1,
+      priority: "low",
+    });
+    expect(screen.getByTestId("kanban-title-input")).toBeInTheDocument();
+    expect(priority).toHaveValue("low");
+    expect(updateCalls()).toHaveLength(2);
+
+    fireEvent.keyDown(screen.getByTestId("kanban-details"), { key: "Escape" });
+
+    expect(await screen.findByTestId("kanban-draft-confirm")).toBeInTheDocument();
+  });
+
+  it("выбор серверного priority в priority-only draft закрывает его без команды", async () => {
+    setDesktopViewport(true);
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [makeTask("a", { title: "Задача A", status: "todo" })],
+    };
+    const operations = createOperations(board, {
+      "kanbaner.tasks.task.update": () => fail("INTERNAL", "Сбой сохранения"),
+    });
+    const updateCalls = () =>
+      operations.calls.filter((call) => call.operationId === "kanbaner.tasks.task.update");
+
+    renderOverlay(operations);
+    await openTask("a");
+    fireEvent.click(screen.getByTestId("kanban-modal-title"));
+
+    const titleInput = await screen.findByTestId("kanban-title-input");
+    const priority = screen.getByTestId("kanban-modal-priority");
+
+    fireEvent.change(titleInput, { target: { value: "Черновик серверного выбора" } });
+    priority.focus();
+    fireEvent.pointerDown(priority);
+    fireEvent.blur(titleInput, { relatedTarget: priority });
+    fireEvent.change(priority, { target: { value: "high" } });
+
+    await waitFor(() => {
+      expect(updateCalls()).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(priority).toBeEnabled();
+    });
+
+    // Текст возвращён к исходному: остаётся только priorityDraft.
+    fireEvent.change(screen.getByTestId("kanban-title-input"), {
+      target: { value: "Задача A" },
+    });
+
+    // Возврат к серверному priority очищает локальный draft без no-op
+    // команды и без повышения версии.
+    fireEvent.change(priority, { target: { value: "medium" } });
+
+    await waitFor(() => {
+      expect(priority).toHaveValue("medium");
+    });
+    expect(screen.queryByTestId("kanban-title-input")).toBeNull();
+    expect(screen.getByTestId("kanban-modal-title")).toHaveTextContent("Задача A");
+    expect(screen.getByTestId("kanban-modal")).toHaveAttribute("data-task-version", "1");
+    expect(updateCalls()).toHaveLength(1);
+
+    // Dirty guard снят: Escape закрывает карточку без подтверждения.
+    fireEvent.keyDown(screen.getByTestId("kanban-details"), { key: "Escape" });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("kanban-details")).toBeNull();
+    });
+    expect(screen.queryByTestId("kanban-draft-confirm")).toBeNull();
+  });
+
   it("не уходит на родителя при невалидном inline title", async () => {
     setDesktopViewport(true);
     const board: FakeBoard = {
