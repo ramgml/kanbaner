@@ -1,7 +1,10 @@
 # Release v0.2.0
 
-Статус: **в подготовке**. Дата: 2026-12-03. Ветка: `release/0.2.0`. Рабочее
-дерево: `.worktrees/release-0.2.0`.
+Статус: **проверен и готов к публикации**. Дата: 2026-12-03. Ветка:
+`release/0.2.0`. Рабочее дерево: `.worktrees/release-0.2.0`.
+
+Release notes: `b537475`; версии: `f7d7ba40df648fa0b7c509476deac316deb4510d`
+(`chore: release v0.2.0`); уточнение публикации: `609a864`.
 
 ## Решение и границы
 
@@ -62,14 +65,31 @@ Chromium.
 - [x] Полный `pnpm check`, включая unit/integration/contract/conformance и
       production build: **164 test files / 2326 tests**, exit 0. Сохраняются 6
       известных Turbopack warnings о dynamic filesystem tracing.
-- [ ] Import boundaries, composition root и native SQLite smoke.
+- [x] Import boundaries, composition root и native SQLite smoke. Дополнительно
+      graceful shutdown/checkpoint test и явный FTS5/unicode61 smoke успешны.
 - [x] Полный production Playwright Chromium: **186/186**.
-- [ ] Миграции на чистой базе и повторный запуск.
-- [ ] Обновление копии данных с `v0.1.0`.
-- [ ] Online `.backup()` активного provider и offline restore в новый каталог.
-- [ ] Установка и production build из архива исходников; native SQLite/FTS5.
-- [ ] Проверка отсутствия секретов; ограничения доступных сканеров указать явно.
-- [ ] Независимое release review.
+- [x] Миграции на чистой базе и повторный запуск: clean `v0.1.0`, два запуска
+      `v0.2.0`, WAL/SHM checkpoint и `integrity_check` успешны.
+- [x] Обновление копии данных с `v0.1.0`: проект, задача и заметка сохранены;
+      global search на `v0.2.0` возвращает 2 ожидаемых hits. Исходная pristine
+      копия сохранена отдельно.
+- [x] Online `.backup()` активного provider через production test hook:
+      **102400 bytes / 25 pages**, `integrity: ok`. Offline restore выполнен в
+      новый каталог; после запуска project/search проверки успешны.
+- [x] Установка и production build из архива исходников `release/0.2.0`;
+      frozen install, lockfile/README/CHANGELOG, native SQLite/FTS5 успешны.
+      Финальный архив будет пересоздан и проверен от annotated tag.
+- [x] Проверка отсутствия секретов: tracked data/private-key paths и
+      high-confidence token/private-key markers в дереве и истории не найдены.
+      Единственный env-подобный путь — шаблон `.env.example`. Dedicated
+      `gitleaks`/другие dedicated scanners недоступны; это ограничение проверки.
+- [x] Независимое release review: blocker/high/medium не найдено; low о порядке
+      публикации исправлен.
+
+Дополнительно выполнен реальный MCP stdio smoke `initialize`/`tools/list`/
+`tools/call`: **24 tools**, `kanbaner_search_query` доступен и возвращает оба
+marker hits. Runtime smoke расположен в
+`/tmp/opencode/kanbaner-upgrade-v020-2rrO4O`; секреты в отчёт не копируются.
 
 ## Публикация
 
