@@ -69,6 +69,50 @@ function makeTask(id: string, column: TaskColumn, position: number, title = id):
   } as Task;
 }
 
+/**
+ * Перенос карточки в другую колонку реальным drag-путём после сокращения меню
+ * до трёх пунктов. jsdom не считает геометрию, поэтому сброс указывает на
+ * контейнер целевой колонки.
+ */
+function dragCardToColumn(taskId: string, columnSelector: string): void {
+  const card = screen.getByTestId(`kanban-card-${taskId}`);
+  const target = document.querySelector<HTMLElement>(columnSelector);
+
+  if (target === null) {
+    throw new Error(`Колонка ${columnSelector} не найдена`);
+  }
+
+  const hadElementFromPoint = "elementFromPoint" in document;
+  const original = document.elementFromPoint;
+
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: () => target,
+  });
+
+  try {
+    fireEvent.pointerDown(card, {
+      pointerType: "mouse",
+      button: 0,
+      isPrimary: true,
+      pointerId: 1,
+      clientX: 10,
+      clientY: 10,
+    });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 120, clientY: 120 });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 120, clientY: 120 });
+  } finally {
+    if (hadElementFromPoint) {
+      Object.defineProperty(document, "elementFromPoint", {
+        configurable: true,
+        value: original,
+      });
+    } else {
+      delete (document as unknown as { elementFromPoint?: unknown }).elementFromPoint;
+    }
+  }
+}
+
 interface Board {
   readonly tasks: Task[];
   readonly columns: TaskColumn[];
@@ -1373,9 +1417,7 @@ describe("управление колонками в KanbanView", () => {
       expect(screen.getByTestId("kanban-card-task-a")).toBeVisible();
     });
 
-    fireEvent.click(screen.getByTestId("kanban-menu-task-a"));
-
-    fireEvent.click(screen.getByRole("menuitem", { name: "Переместить в In Progress" }));
+    dragCardToColumn("task-a", '[data-kanban-column-id="column-project-a-in-progress"]');
 
     act(() => {
       updateKanbanQuery({ projectId: "project-b" });
@@ -1472,9 +1514,7 @@ describe("управление колонками в KanbanView", () => {
       expect(screen.getByTestId("kanban-card-a")).toBeVisible();
     });
 
-    fireEvent.click(screen.getByTestId("kanban-menu-a"));
-
-    fireEvent.click(screen.getByRole("menuitem", { name: "Переместить в In Progress" }));
+    dragCardToColumn("a", '[data-kanban-column-id="column-project-1-in-progress"]');
     view.unmount();
 
     await act(async () => {

@@ -28,6 +28,7 @@ import {
   LoadingState,
   ModalDialog,
   createProjectFormValues,
+  useCardDisplay,
   type ProjectFormValues,
   type UiOperationInvoker,
 } from "@kanbaner/task-ui";
@@ -462,6 +463,8 @@ export function KanbanView({
     () => projects.find((project) => project.id === effectiveProjectId) ?? null,
     [projects, effectiveProjectId],
   );
+  const cardDisplay = useCardDisplay(effectiveProjectId);
+  const showBulkSelection = cardDisplay.showCheckbox;
   const {
     summary,
     loading: summaryLoading,
@@ -1275,6 +1278,28 @@ export function KanbanView({
     }
   }, [bulkTargetId, columnList]);
 
+  // Скрытие галочек отключает массовый выбор. Уже отправленная доменная
+  // mutation не отменяется: очищается только UI selection, а поздний ответ не
+  // сможет его реанимировать, потому что bulkSelectionRef уже пуст.
+  useEffect(() => {
+    if (showBulkSelection) {
+      return;
+    }
+
+    const hadSelection = bulkSelectionRef.current.size > 0;
+
+    if (hadSelection) {
+      bulkSelectionRef.current = new Map();
+      setBulkSelection(new Map());
+    }
+
+    bulkNeedsRefreshRef.current = false;
+    setBulkNeedsRefresh(false);
+    setBulkError(null);
+    setBulkDeleteOpen(false);
+    setBulkDeleteError(null);
+  }, [showBulkSelection]);
+
   // Первая фактическая колонка должна быть активной после загрузки/смены
   // проекта. Браузер иногда восстанавливает горизонтальный scroll контейнера
   // (например, после full navigation), поэтому сбрасываем его один раз на
@@ -1754,12 +1779,9 @@ export function KanbanView({
     }
   };
 
-  const moveToColumn = (task: Task, columnId: string): void => {
-    void moveTask(task, columnId, { kind: "append" }, { columnId, beforeId: null });
-  };
-
   const toggleBulkSelection = (task: Task, checked: boolean): void => {
     if (
+      !showBulkSelection ||
       bulkGuardRef.current ||
       bulkNeedsRefreshRef.current ||
       task.projectId !== effectiveProjectIdRef.current
@@ -3724,7 +3746,7 @@ export function KanbanView({
             ) : null}
           </form>
 
-          {bulkSelection.size === 0 ? null : (
+          {bulkSelection.size === 0 || !showBulkSelection ? null : (
             <section
               data-testid="kanban-bulk-bar"
               aria-label="Массовые действия"
@@ -4002,8 +4024,6 @@ export function KanbanView({
                           task={task}
                           index={cardIndex}
                           columnSize={items.length}
-                          columns={columnList}
-                          currentColumnId={column.id}
                           subtaskCount={
                             task.parentTaskId === null ? (subtaskCounts[task.id] ?? null) : 0
                           }
@@ -4017,7 +4037,6 @@ export function KanbanView({
                           onOpen={(openedTask) => {
                             updateKanbanQuery({ taskId: openedTask.id });
                           }}
-                          onMoveTo={moveToColumn}
                           onReorder={reorder}
                           onDelete={openCardDelete}
                           onDragStart={startDrag}

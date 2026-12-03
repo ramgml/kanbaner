@@ -3,35 +3,12 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { Task, TaskColumn } from "@kanbaner/plugin-tasks/contract";
+import type { Task } from "@kanbaner/plugin-tasks/contract";
 import { CARD_DISPLAY_DEFAULT, setCardDisplay } from "@kanbaner/task-ui";
 
 import { KanbanCard } from "./ui/kanban-card.tsx";
 
 const TIMESTAMP = "2026-02-01T00:00:00.000Z";
-
-const COLUMNS: readonly TaskColumn[] = [
-  {
-    id: "column-project-1-legacy-todo",
-    projectId: "project-1",
-    title: "К выполнению",
-    status: "todo",
-    position: 0,
-    version: 1,
-    createdAt: TIMESTAMP,
-    updatedAt: TIMESTAMP,
-  },
-  {
-    id: "column-project-1-legacy-done",
-    projectId: "project-1",
-    title: "Готово",
-    status: "done",
-    position: 1,
-    version: 1,
-    createdAt: TIMESTAMP,
-    updatedAt: TIMESTAMP,
-  },
-];
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
@@ -53,32 +30,34 @@ function makeTask(overrides: Partial<Task> = {}): Task {
   } as Task;
 }
 
+function cardProps(
+  task: Task,
+  overrides: Partial<Parameters<typeof KanbanCard>[0]> = {},
+): Parameters<typeof KanbanCard>[0] {
+  return {
+    task,
+    index: 0,
+    columnSize: 1,
+    subtaskCount: 1,
+    selected: false,
+    pending: false,
+    conflict: false,
+    dragging: false,
+    onOpen: vi.fn(),
+    onReorder: vi.fn(),
+    onDelete: vi.fn(),
+    onDragStart: vi.fn(),
+    ...overrides,
+  };
+}
+
 function renderCard(task: Task, overrides: Partial<Parameters<typeof KanbanCard>[0]> = {}) {
-  return render(
-    <KanbanCard
-      task={task}
-      index={0}
-      columnSize={1}
-      columns={COLUMNS}
-      currentColumnId="column-project-1-legacy-todo"
-      subtaskCount={1}
-      selected={false}
-      pending={false}
-      conflict={false}
-      dragging={false}
-      onOpen={vi.fn()}
-      onMoveTo={vi.fn()}
-      onReorder={vi.fn()}
-      onDelete={vi.fn()}
-      onDragStart={vi.fn()}
-      {...overrides}
-    />,
-  );
+  return render(<KanbanCard {...cardProps(task, overrides)} />);
 }
 
 beforeEach(() => {
   window.localStorage.clear();
-  setCardDisplay(CARD_DISPLAY_DEFAULT);
+  setCardDisplay("project-1", CARD_DISPLAY_DEFAULT);
 });
 
 afterEach(() => {
@@ -99,22 +78,19 @@ describe("KanbanCard", () => {
     expect(within(card).getByLabelText("Ещё тегов: 2")).toHaveTextContent("+2");
   });
 
-  it("размещает меню и чекбокс справа сверху, заголовок обтекает их", () => {
+  it("держит меню справа сверху, а заголовок обтекает его", () => {
     renderCard(makeTask());
 
     const menu = screen.getByTestId("kanban-menu-task-1");
     const title = screen.getByTestId("kanban-open-task-1");
     const controls = screen.getByTestId("kanban-card-controls-task-1");
     const header = screen.getByTestId("kanban-card-header-task-1");
-    const checkboxTarget = screen.getByTestId("kanban-bulk-check-target-task-1");
 
     expect(screen.queryByTestId("kanban-drag-task-1")).toBeNull();
     expect(header).toContainElement(controls);
     expect(header).toContainElement(title);
     expect(controls).toContainElement(menu);
-    expect(controls).toContainElement(checkboxTarget);
-    expect(controls.firstElementChild).toBe(menu);
-    expect(controls.lastElementChild).toBe(checkboxTarget);
+    expect(controls.children).toHaveLength(1);
     expect(header.style.display).toBe("flow-root");
     expect(controls).toHaveClass("float-right");
     expect(controls).toHaveClass("relative");
@@ -145,7 +121,7 @@ describe("KanbanCard", () => {
     expect(onOpen).toHaveBeenCalledTimes(2);
   });
 
-  it("даёт доступный чекбокс выбора, который не открывает карточку и не начинает drag", () => {
+  it("размещает доступный чекбокс в нижнем правом футере и не открывает карточку", () => {
     const onOpen = vi.fn();
     const onDragStart = vi.fn();
     const onBulkToggle = vi.fn();
@@ -161,10 +137,21 @@ describe("KanbanCard", () => {
       name: "Выбрать задачу Компактная карточка",
     });
     const hitTarget = screen.getByTestId("kanban-bulk-check-target-task-1");
+    const footer = screen.getByTestId("kanban-card-footer-task-1");
+    const card = screen.getByTestId("kanban-card-task-1");
+    const metadata = screen.getByTestId("kanban-card-metadata-task-1");
 
     expect(checkbox).toBeChecked();
     expect(checkbox).toHaveClass("size-5");
     expect(hitTarget).toHaveClass("size-10");
+    // Чекбокс вынесен из header-controls в собственный footer.
+    expect(screen.queryByTestId("kanban-card-controls-task-1")).not.toContainElement(hitTarget);
+    expect(footer).toContainElement(hitTarget);
+    expect(footer).toHaveClass("mt-auto");
+    expect(footer).toHaveClass("justify-end");
+    expect(
+      metadata.compareDocumentPosition(footer) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
     fireEvent.pointerDown(checkbox, { clientX: 10, clientY: 10 });
     fireEvent.pointerMove(window, { clientX: 80, clientY: 80 });
@@ -175,82 +162,53 @@ describe("KanbanCard", () => {
 
     expect(onBulkToggle).toHaveBeenCalledWith(expect.objectContaining({ id: "task-1" }), false);
     expect(onOpen).not.toHaveBeenCalled();
+    expect(card).toBeInTheDocument();
   });
 
-  it("показывает компактный срок с доступным текстом и датой", () => {
+  it("скрывает чекбокс и футер при showCheckbox=false", () => {
+    act(() => {
+      setCardDisplay("project-1", { ...CARD_DISPLAY_DEFAULT, showCheckbox: false });
+    });
+
+    renderCard(makeTask());
+
+    expect(screen.queryByTestId("kanban-bulk-check-task-1")).toBeNull();
+    expect(screen.queryByTestId("kanban-bulk-check-target-task-1")).toBeNull();
+    expect(screen.queryByTestId("kanban-card-footer-task-1")).toBeNull();
+  });
+
+  it("показывает приоритет, срок и подзадачи только иконками с полным текстом", () => {
     const today = new Date().toISOString().slice(0, 10);
-    const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-    const { rerender } = renderCard(makeTask({ dueAt: "2020-01-01T00:00:00.000Z" }));
+    renderCard(makeTask({ dueAt: `${today}T00:00:00.000Z` }), { subtaskCount: 3 });
 
-    expect(screen.getByTestId("kanban-due-task-1")).toHaveTextContent("Просрочено");
+    const card = screen.getByTestId("kanban-card-task-1");
+    const priority = screen.getByTestId("kanban-priority-task-1");
+    const due = screen.getByTestId("kanban-due-task-1");
+    const subtasks = screen.getByTestId("kanban-subtasks-task-1");
 
-    rerender(
-      <KanbanCard
-        task={makeTask({ dueAt: `${today}T00:00:00.000Z` })}
-        index={0}
-        columnSize={1}
-        columns={COLUMNS}
-        currentColumnId="column-project-1-legacy-todo"
-        subtaskCount={1}
-        selected={false}
-        pending={false}
-        conflict={false}
-        dragging={false}
-        onOpen={vi.fn()}
-        onMoveTo={vi.fn()}
-        onReorder={vi.fn()}
-        onDelete={vi.fn()}
-        onDragStart={vi.fn()}
-      />,
-    );
-    expect(screen.getByTestId("kanban-due-task-1")).toHaveTextContent("Сегодня");
+    // Видимого текста у metadata нет — только иконки.
+    expect(priority).toHaveTextContent("");
+    expect(due).toHaveTextContent("");
+    expect(subtasks).toHaveTextContent("");
+    expect(card).not.toHaveTextContent("Высокий");
+    expect(card).not.toHaveTextContent("Подзадачи");
 
-    rerender(
-      <KanbanCard
-        task={makeTask({ dueAt: `${tomorrow}T00:00:00.000Z` })}
-        index={0}
-        columnSize={1}
-        columns={COLUMNS}
-        currentColumnId="column-project-1-legacy-todo"
-        subtaskCount={1}
-        selected={false}
-        pending={false}
-        conflict={false}
-        dragging={false}
-        onOpen={vi.fn()}
-        onMoveTo={vi.fn()}
-        onReorder={vi.fn()}
-        onDelete={vi.fn()}
-        onDragStart={vi.fn()}
-      />,
-    );
-    expect(screen.getByTestId("kanban-due-task-1")).toHaveTextContent("Завтра");
+    expect(priority).toHaveAttribute("role", "img");
+    expect(priority).toHaveAttribute("aria-label", "Приоритет: Высокий");
+    expect(priority).toHaveAttribute("title", "Приоритет: Высокий");
 
-    rerender(
-      <KanbanCard
-        task={makeTask({ dueAt: "2030-01-10T00:00:00.000Z" })}
-        index={0}
-        columnSize={1}
-        columns={COLUMNS}
-        currentColumnId="column-project-1-legacy-todo"
-        subtaskCount={1}
-        selected={false}
-        pending={false}
-        conflict={false}
-        dragging={false}
-        onOpen={vi.fn()}
-        onMoveTo={vi.fn()}
-        onReorder={vi.fn()}
-        onDelete={vi.fn()}
-        onDragStart={vi.fn()}
-      />,
-    );
-    expect(screen.getByTestId("kanban-due-task-1")).toHaveTextContent("10.01.2030");
-    expect(screen.getByTestId("kanban-due-task-1")).toHaveAttribute(
-      "aria-label",
-      "Срок 10.01.2030",
-    );
+    expect(due).toHaveAttribute("role", "img");
+    expect(due).toHaveAttribute("aria-label", "Срок сегодня");
+    expect(due).toHaveAttribute("title", expect.stringContaining("сегодня"));
+
+    expect(subtasks).toHaveAttribute("role", "img");
+    expect(subtasks).toHaveAttribute("aria-label", "Подзадачи: 3");
+    expect(subtasks).toHaveAttribute("title", "Подзадачи: 3");
+
+    for (const badge of [priority, due, subtasks]) {
+      expect(badge.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
+    }
   });
 
   it("не показывает бейдж проекта на карточке доски", () => {
@@ -266,25 +224,7 @@ describe("KanbanCard", () => {
     expect(screen.queryByTestId("kanban-pending-task-1")).toBeNull();
     expect(screen.queryByTestId("kanban-conflict-task-1")).toBeNull();
 
-    rerender(
-      <KanbanCard
-        task={makeTask()}
-        index={0}
-        columnSize={1}
-        columns={COLUMNS}
-        currentColumnId="column-project-1-legacy-todo"
-        subtaskCount={1}
-        selected={false}
-        pending
-        conflict
-        dragging={false}
-        onOpen={vi.fn()}
-        onMoveTo={vi.fn()}
-        onReorder={vi.fn()}
-        onDelete={vi.fn()}
-        onDragStart={vi.fn()}
-      />,
-    );
+    rerender(<KanbanCard {...cardProps(makeTask(), { pending: true, conflict: true })} />);
 
     expect(screen.getByTestId("kanban-pending-task-1")).toHaveTextContent("Сохранение…");
     expect(screen.getByTestId("kanban-conflict-task-1")).toHaveTextContent("Конфликт версий");
@@ -309,10 +249,34 @@ describe("KanbanCard", () => {
     fireEvent.click(trigger);
 
     const menu = screen.getByTestId("kanban-card-menu-task-1");
-    const up = within(menu).getByRole("menuitem", { name: "Выше" });
+    const start = within(menu).getByRole("menuitem", { name: "В начало" });
 
     expect(trigger).toHaveAttribute("aria-expanded", "true");
-    expect(up).toBeDisabled();
+    expect(start).toBeDisabled();
+  });
+
+  it("содержит ровно три пункта меню и вызывает reorder для начала и конца", () => {
+    const onReorder = vi.fn();
+
+    renderCard(makeTask(), { index: 1, columnSize: 3, onReorder });
+
+    fireEvent.click(screen.getByTestId("kanban-menu-task-1"));
+
+    const menu = screen.getByTestId("kanban-card-menu-task-1");
+    const items = within(menu).getAllByRole("menuitem");
+
+    expect(items.map((item) => item.textContent)).toEqual(["В начало", "В конец", "Удалить"]);
+
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "В начало" }));
+    expect(onReorder).toHaveBeenCalledWith(expect.objectContaining({ id: "task-1" }), "start");
+
+    fireEvent.click(screen.getByTestId("kanban-menu-task-1"));
+    fireEvent.click(
+      within(screen.getByTestId("kanban-card-menu-task-1")).getByRole("menuitem", {
+        name: "В конец",
+      }),
+    );
+    expect(onReorder).toHaveBeenCalledWith(expect.objectContaining({ id: "task-1" }), "end");
   });
 
   it("помещает destructive «Удалить» последним пунктом меню и вызывает onDelete", () => {
@@ -369,17 +333,17 @@ describe("KanbanCard", () => {
 
     expect(menu).toHaveAttribute("role", "menu");
     await waitFor(() => {
-      expect(within(menu).getByRole("menuitem", { name: "Переместить в Готово" })).toHaveFocus();
+      expect(within(menu).getByRole("menuitem", { name: "В начало" })).toHaveFocus();
     });
 
     fireEvent.keyDown(menu, { key: "ArrowDown" });
-    expect(within(menu).getByRole("menuitem", { name: "Выше" })).toHaveFocus();
+    expect(within(menu).getByRole("menuitem", { name: "В конец" })).toHaveFocus();
 
     fireEvent.keyDown(menu, { key: "End" });
     expect(within(menu).getByRole("menuitem", { name: "Удалить" })).toHaveFocus();
 
     fireEvent.keyDown(menu, { key: "Home" });
-    expect(within(menu).getByRole("menuitem", { name: "Переместить в Готово" })).toHaveFocus();
+    expect(within(menu).getByRole("menuitem", { name: "В начало" })).toHaveFocus();
 
     fireEvent.keyDown(menu, { key: "Tab" });
     expect(screen.queryByTestId("kanban-card-menu-task-1")).toBeNull();
@@ -413,40 +377,8 @@ describe("KanbanCard", () => {
 
     render(
       <>
-        <KanbanCard
-          task={first}
-          index={0}
-          columnSize={2}
-          columns={COLUMNS}
-          currentColumnId="column-project-1-legacy-todo"
-          subtaskCount={0}
-          selected={false}
-          pending={false}
-          conflict={false}
-          dragging={false}
-          onOpen={vi.fn()}
-          onMoveTo={vi.fn()}
-          onReorder={vi.fn()}
-          onDelete={vi.fn()}
-          onDragStart={vi.fn()}
-        />
-        <KanbanCard
-          task={second}
-          index={1}
-          columnSize={2}
-          columns={COLUMNS}
-          currentColumnId="column-project-1-legacy-todo"
-          subtaskCount={0}
-          selected={false}
-          pending={false}
-          conflict={false}
-          dragging={false}
-          onOpen={vi.fn()}
-          onMoveTo={vi.fn()}
-          onReorder={vi.fn()}
-          onDelete={vi.fn()}
-          onDragStart={vi.fn()}
-        />
+        <KanbanCard {...cardProps(first, { columnSize: 2, subtaskCount: 0 })} />
+        <KanbanCard {...cardProps(second, { index: 1, columnSize: 2, subtaskCount: 0 })} />
       </>,
     );
 
@@ -475,7 +407,7 @@ describe("KanbanCard", () => {
 
     fireEvent.pointerDown(
       within(screen.getByTestId("kanban-card-menu-task-1")).getByRole("menuitem", {
-        name: "Переместить в Готово",
+        name: "В конец",
       }),
       { clientX: 10, clientY: 10 },
     );
@@ -708,7 +640,7 @@ describe("KanbanCard", () => {
     expect(screen.queryByTestId("kanban-card-description-task-1")).toBeNull();
   });
 
-  it("скрывает поля карточки по общим настройкам и не оставляет пустую обёртку", () => {
+  it("скрывает поля карточки по настройкам проекта и не оставляет пустую обёртку", () => {
     renderCard(makeTask({ dueAt: "2020-01-01T00:00:00.000Z" }));
 
     expect(screen.getByTestId("kanban-card-metadata-task-1")).toBeInTheDocument();
@@ -717,7 +649,7 @@ describe("KanbanCard", () => {
     expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
 
     act(() => {
-      setCardDisplay({ priority: false, due: true, subtasks: true });
+      setCardDisplay("project-1", { ...CARD_DISPLAY_DEFAULT, priority: false });
     });
 
     expect(screen.queryByTestId("kanban-priority-task-1")).toBeNull();
@@ -726,7 +658,12 @@ describe("KanbanCard", () => {
     expect(screen.getByTestId("kanban-card-metadata-task-1")).toBeInTheDocument();
 
     act(() => {
-      setCardDisplay({ priority: false, due: false, subtasks: false });
+      setCardDisplay("project-1", {
+        priority: false,
+        due: false,
+        subtasks: false,
+        showCheckbox: true,
+      });
     });
 
     expect(screen.queryByTestId("kanban-card-metadata-task-1")).toBeNull();
@@ -741,12 +678,22 @@ describe("KanbanCard", () => {
     expect(card.style.borderLeftColor).not.toBe("");
 
     act(() => {
-      setCardDisplay({ priority: true, due: false, subtasks: true });
+      setCardDisplay("project-1", { ...CARD_DISPLAY_DEFAULT, priority: true, due: false });
     });
 
     expect(screen.getByTestId("kanban-priority-task-1")).toBeInTheDocument();
     expect(screen.queryByTestId("kanban-due-task-1")).toBeNull();
     expect(screen.getByTestId("kanban-subtasks-task-1")).toBeInTheDocument();
+  });
+
+  it("не применяет настройки чужого проекта", () => {
+    act(() => {
+      setCardDisplay("project-2", { ...CARD_DISPLAY_DEFAULT, priority: false });
+    });
+
+    renderCard(makeTask());
+
+    expect(screen.getByTestId("kanban-priority-task-1")).toBeInTheDocument();
   });
 
   it("показывает приоритет левой полосой и флажком, не заливая карточку", () => {
@@ -791,24 +738,7 @@ describe("KanbanCard", () => {
     suppress = false;
 
     rerender(
-      <KanbanCard
-        task={makeTask()}
-        index={0}
-        columnSize={1}
-        columns={COLUMNS}
-        currentColumnId="column-project-1-legacy-todo"
-        subtaskCount={1}
-        selected={false}
-        pending={false}
-        conflict={false}
-        dragging={false}
-        onOpen={onOpen}
-        onMoveTo={vi.fn()}
-        onReorder={vi.fn()}
-        onDelete={vi.fn()}
-        onDragStart={vi.fn()}
-        shouldSuppressClick={() => suppress}
-      />,
+      <KanbanCard {...cardProps(makeTask(), { onOpen, shouldSuppressClick: () => suppress })} />,
     );
 
     fireEvent.click(screen.getByTestId("kanban-open-task-1"));

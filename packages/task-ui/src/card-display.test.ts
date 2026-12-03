@@ -4,6 +4,7 @@ import {
   CARD_DISPLAY_DEFAULT,
   CARD_DISPLAY_EVENT,
   CARD_DISPLAY_STORAGE_KEY,
+  cardDisplayStorageKey,
   getCardDisplaySnapshot,
   normalizeCardDisplay,
   persistCardDisplay,
@@ -11,6 +12,14 @@ import {
   setCardDisplay,
   subscribeCardDisplay,
 } from "./card-display.ts";
+
+let projectSequence = 0;
+
+function nextProjectId(label = "project"): string {
+  projectSequence += 1;
+
+  return `${label}-${String(projectSequence)}`;
+}
 
 function fakeStorage(seed: Readonly<Record<string, string>> = {}): Storage {
   const values = new Map(Object.entries(seed));
@@ -33,14 +42,20 @@ function fakeStorage(seed: Readonly<Record<string, string>> = {}): Storage {
   } as Storage;
 }
 
+function projectStored(projectId: string): unknown {
+  return JSON.parse(window.localStorage.getItem(cardDisplayStorageKey(projectId)) ?? "null");
+}
+
+function legacyStored(): unknown {
+  return JSON.parse(window.localStorage.getItem(CARD_DISPLAY_STORAGE_KEY) ?? "null");
+}
+
 beforeEach(() => {
   window.localStorage.clear();
-  setCardDisplay(CARD_DISPLAY_DEFAULT);
 });
 
 afterEach(() => {
   window.localStorage.clear();
-  setCardDisplay(CARD_DISPLAY_DEFAULT);
 });
 
 describe("normalizeCardDisplay", () => {
@@ -53,38 +68,77 @@ describe("normalizeCardDisplay", () => {
     );
   });
 
-  it("принимает только настоящие boolean и заполняет отсутствующие поля default-ом", () => {
+  it("принимает только настоящие boolean и нормализует отсутствующий showCheckbox как true", () => {
     expect(normalizeCardDisplay({ priority: false })).toEqual({
       priority: false,
       due: true,
       subtasks: true,
+      showCheckbox: true,
     });
-    expect(normalizeCardDisplay({ priority: false, due: false, subtasks: false })).toEqual({
+    expect(
+      normalizeCardDisplay({ priority: false, due: false, subtasks: false, showCheckbox: false }),
+    ).toEqual({
       priority: false,
       due: false,
       subtasks: false,
+      showCheckbox: false,
     });
+    expect(normalizeCardDisplay({ showCheckbox: "false" })).toEqual(CARD_DISPLAY_DEFAULT);
   });
 });
 
 describe("readStoredCardDisplay / persistCardDisplay", () => {
-  it("читает strict JSON и игнорирует повреждённое значение", () => {
+  it("читает project-specific строгий JSON и игнорирует повреждённое значение", () => {
+    const projectId = nextProjectId();
     const storage = fakeStorage({
-      [CARD_DISPLAY_STORAGE_KEY]: JSON.stringify({
+      [cardDisplayStorageKey(projectId)]: JSON.stringify({
         priority: false,
         due: true,
         subtasks: false,
+        showCheckbox: false,
       }),
     });
 
-    expect(readStoredCardDisplay(storage)).toEqual({
+    expect(readStoredCardDisplay(projectId, storage)).toEqual({
       priority: false,
       due: true,
       subtasks: false,
+      showCheckbox: false,
     });
 
-    storage.setItem(CARD_DISPLAY_STORAGE_KEY, "{not json");
-    expect(readStoredCardDisplay(storage)).toEqual(CARD_DISPLAY_DEFAULT);
+    storage.setItem(cardDisplayStorageKey(projectId), "{not json");
+    expect(readStoredCardDisplay(projectId, storage)).toEqual(CARD_DISPLAY_DEFAULT);
+  });
+
+  it("использует legacy-запись только пока нет project-specific", () => {
+    const projectId = nextProjectId();
+    const storage = fakeStorage({
+      [CARD_DISPLAY_STORAGE_KEY]: JSON.stringify({
+        priority: false,
+        due: false,
+        subtasks: true,
+      }),
+    });
+
+    // В legacy нет showCheckbox — он нормализуется как true.
+    expect(readStoredCardDisplay(projectId, storage)).toEqual({
+      priority: false,
+      due: false,
+      subtasks: true,
+      showCheckbox: true,
+    });
+
+    storage.setItem(
+      cardDisplayStorageKey(projectId),
+      JSON.stringify({ priority: true, due: true, subtasks: true, showCheckbox: false }),
+    );
+
+    expect(readStoredCardDisplay(projectId, storage)).toEqual({
+      priority: true,
+      due: true,
+      subtasks: true,
+      showCheckbox: false,
+    });
   });
 
   it("не падает, если storage блокирован", () => {
@@ -96,108 +150,217 @@ describe("readStoredCardDisplay / persistCardDisplay", () => {
         throw new Error("blocked");
       },
     } as unknown as Storage;
+    const projectId = nextProjectId();
 
-    expect(readStoredCardDisplay(blocked)).toEqual(CARD_DISPLAY_DEFAULT);
+    expect(readStoredCardDisplay(projectId, blocked)).toEqual(CARD_DISPLAY_DEFAULT);
     expect(() => {
-      persistCardDisplay(CARD_DISPLAY_DEFAULT, blocked);
+      persistCardDisplay(projectId, CARD_DISPLAY_DEFAULT, blocked);
     }).not.toThrow();
   });
 
-  it("сохраняет и читает настройки", () => {
+  it("сохраняет только project-specific ключ и не трогает legacy", () => {
+    const projectId = nextProjectId();
     const storage = fakeStorage();
 
-    persistCardDisplay({ priority: false, due: false, subtasks: true }, storage);
-    expect(readStoredCardDisplay(storage)).toEqual({
+    persistCardDisplay(
+      projectId,
+      { priority: false, due: false, subtasks: true, showCheckbox: false },
+      storage,
+    );
+
+    expect(JSON.parse(storage.getItem(cardDisplayStorageKey(projectId)) ?? "null")).toEqual({
       priority: false,
       due: false,
       subtasks: true,
+      showCheckbox: false,
     });
+    expect(storage.getItem(CARD_DISPLAY_STORAGE_KEY)).toBeNull();
   });
 });
 
 describe("setCardDisplay", () => {
-  it("держит стабильный snapshot до изменения", () => {
-    const first = getCardDisplaySnapshot();
+  it("держит стабильный snapshot до изменения отдельно для каждого проекта", () => {
+    const projectA = nextProjectId();
+    const projectB = nextProjectId();
+    const first = getCardDisplaySnapshot(projectA);
 
-    expect(getCardDisplaySnapshot()).toBe(first);
+    expect(getCardDisplaySnapshot(projectA)).toBe(first);
+    expect(getCardDisplaySnapshot(projectB)).toBe(first);
 
-    setCardDisplay({ priority: false, due: true, subtasks: true });
+    setCardDisplay(projectA, { priority: false, due: true, subtasks: true, showCheckbox: true });
 
-    const next = getCardDisplaySnapshot();
+    const next = getCardDisplaySnapshot(projectA);
 
     expect(next).not.toBe(first);
-    expect(getCardDisplaySnapshot()).toBe(next);
+    expect(getCardDisplaySnapshot(projectA)).toBe(next);
+    expect(getCardDisplaySnapshot(projectB)).toBe(first);
     expect(next.priority).toBe(false);
   });
 
-  it("сохраняет значение в localStorage для этой вкладки и других", () => {
-    setCardDisplay({ priority: false, due: true, subtasks: false });
+  it("сохраняет project-specific значение и не смешивает проекты", () => {
+    const projectA = nextProjectId();
+    const projectB = nextProjectId();
 
-    expect(JSON.parse(window.localStorage.getItem(CARD_DISPLAY_STORAGE_KEY) ?? "null")).toEqual({
+    setCardDisplay(projectA, {
       priority: false,
       due: true,
       subtasks: false,
+      showCheckbox: false,
     });
-    expect(getCardDisplaySnapshot()).toEqual({
+
+    expect(projectStored(projectA)).toEqual({
       priority: false,
       due: true,
       subtasks: false,
+      showCheckbox: false,
     });
+    expect(projectStored(projectB)).toBeNull();
+    expect(legacyStored()).toBeNull();
+    expect(getCardDisplaySnapshot(projectA)).toEqual({
+      priority: false,
+      due: true,
+      subtasks: false,
+      showCheckbox: false,
+    });
+    expect(getCardDisplaySnapshot(projectB)).toEqual(CARD_DISPLAY_DEFAULT);
   });
 
   it("не пишет и не уведомляет, если значение не изменилось", () => {
-    setCardDisplay({ priority: true, due: true, subtasks: true });
-    const snapshot = getCardDisplaySnapshot();
-    const raw = window.localStorage.getItem(CARD_DISPLAY_STORAGE_KEY);
+    const projectId = nextProjectId();
 
-    setCardDisplay({ priority: true, due: true, subtasks: true });
+    setCardDisplay(projectId, CARD_DISPLAY_DEFAULT);
+    const snapshot = getCardDisplaySnapshot(projectId);
+    const listener = vi.fn();
+    const unsubscribe = subscribeCardDisplay(projectId, listener);
 
-    expect(getCardDisplaySnapshot()).toBe(snapshot);
-    expect(window.localStorage.getItem(CARD_DISPLAY_STORAGE_KEY)).toBe(raw);
+    setCardDisplay(projectId, CARD_DISPLAY_DEFAULT);
+
+    expect(getCardDisplaySnapshot(projectId)).toBe(snapshot);
+    expect(projectStored(projectId)).toBeNull();
+    expect(listener).not.toHaveBeenCalled();
+
+    unsubscribe();
   });
 
-  it("обновляет snapshot из custom event текущей вкладки", () => {
-    const listener = vi.fn();
-    const unsubscribe = subscribeCardDisplay(listener);
+  it("обновляет snapshot из custom event только целевого проекта", () => {
+    const projectA = nextProjectId();
+    const projectB = nextProjectId();
+    const listenerA = vi.fn();
+    const listenerB = vi.fn();
+    const unsubscribeA = subscribeCardDisplay(projectA, listenerA);
+    const unsubscribeB = subscribeCardDisplay(projectB, listenerB);
 
     window.localStorage.setItem(
-      CARD_DISPLAY_STORAGE_KEY,
+      cardDisplayStorageKey(projectA),
       JSON.stringify({ priority: false, due: false, subtasks: true }),
     );
-    window.dispatchEvent(new Event(CARD_DISPLAY_EVENT));
+    window.dispatchEvent(new CustomEvent(CARD_DISPLAY_EVENT, { detail: { projectId: projectA } }));
 
-    expect(getCardDisplaySnapshot()).toEqual({
+    expect(getCardDisplaySnapshot(projectA)).toEqual({
       priority: false,
       due: false,
       subtasks: true,
+      showCheckbox: true,
     });
-    expect(listener).toHaveBeenCalledTimes(1);
+    expect(getCardDisplaySnapshot(projectB)).toEqual(CARD_DISPLAY_DEFAULT);
+    expect(listenerA).toHaveBeenCalledTimes(1);
+    expect(listenerB).toHaveBeenCalledTimes(1);
 
-    unsubscribe();
+    unsubscribeA();
+    unsubscribeB();
   });
 
-  it("обновляет snapshot из storage event другой вкладки", () => {
-    const listener = vi.fn();
-    const unsubscribe = subscribeCardDisplay(listener);
+  it("обновляет snapshot из storage event отдельного проекта", () => {
+    const projectA = nextProjectId();
+    const projectB = nextProjectId();
 
-    window.localStorage.setItem(
-      CARD_DISPLAY_STORAGE_KEY,
-      JSON.stringify({ priority: true, due: false, subtasks: false }),
-    );
-    window.dispatchEvent(
-      new StorageEvent("storage", {
-        key: CARD_DISPLAY_STORAGE_KEY,
-        newValue: JSON.stringify({ priority: true, due: false, subtasks: false }),
-      }),
-    );
+    getCardDisplaySnapshot(projectA);
+    getCardDisplaySnapshot(projectB);
 
-    expect(getCardDisplaySnapshot()).toEqual({
+    const value = JSON.stringify({
       priority: true,
       due: false,
       subtasks: false,
+      showCheckbox: true,
     });
-    expect(listener).toHaveBeenCalledTimes(1);
 
-    unsubscribe();
+    window.localStorage.setItem(cardDisplayStorageKey(projectA), value);
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: cardDisplayStorageKey(projectA), newValue: value }),
+    );
+
+    expect(getCardDisplaySnapshot(projectA)).toEqual({
+      priority: true,
+      due: false,
+      subtasks: false,
+      showCheckbox: true,
+    });
+    expect(getCardDisplaySnapshot(projectB)).toEqual(CARD_DISPLAY_DEFAULT);
+  });
+
+  it("legacy-событие обновляет только проекты без собственной записи", () => {
+    const projectA = nextProjectId();
+    const projectB = nextProjectId();
+
+    getCardDisplaySnapshot(projectA);
+    setCardDisplay(projectB, {
+      priority: false,
+      due: false,
+      subtasks: false,
+      showCheckbox: false,
+    });
+
+    const legacy = JSON.stringify({ priority: false, due: true, subtasks: false });
+
+    window.localStorage.setItem(CARD_DISPLAY_STORAGE_KEY, legacy);
+    window.dispatchEvent(
+      new StorageEvent("storage", { key: CARD_DISPLAY_STORAGE_KEY, newValue: legacy }),
+    );
+
+    // A не имеет своей записи и получает legacy-значение.
+    expect(getCardDisplaySnapshot(projectA)).toEqual({
+      priority: false,
+      due: true,
+      subtasks: false,
+      showCheckbox: true,
+    });
+    // B уже имеет project-specific запись и legacy его не меняет.
+    expect(getCardDisplaySnapshot(projectB)).toEqual({
+      priority: false,
+      due: false,
+      subtasks: false,
+      showCheckbox: false,
+    });
+  });
+
+  it("не теряет значения при переходе A → B → A", () => {
+    const projectA = nextProjectId();
+    const projectB = nextProjectId();
+
+    setCardDisplay(projectA, {
+      priority: false,
+      due: true,
+      subtasks: false,
+      showCheckbox: false,
+    });
+    setCardDisplay(projectB, {
+      priority: true,
+      due: false,
+      subtasks: false,
+      showCheckbox: true,
+    });
+
+    expect(getCardDisplaySnapshot(projectA)).toEqual({
+      priority: false,
+      due: true,
+      subtasks: false,
+      showCheckbox: false,
+    });
+    expect(getCardDisplaySnapshot(projectB)).toEqual({
+      priority: true,
+      due: false,
+      subtasks: false,
+      showCheckbox: true,
+    });
   });
 });

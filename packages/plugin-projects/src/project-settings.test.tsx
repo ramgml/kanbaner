@@ -146,6 +146,10 @@ async function openSettings(): Promise<HTMLElement> {
 
 beforeEach(() => {
   window.localStorage.clear();
+  // Module-level snapshots переживают localStorage.clear(). Штатный
+  // storage-событие с key=null заставляет store перечитать все известные
+  // проекты из уже очищенного localStorage и не оставляет stale project-1.
+  window.dispatchEvent(new StorageEvent("storage", { key: null }));
   window.history.replaceState(null, "", "/view/projects");
   resetKanbanQueryForTests("");
 });
@@ -2472,5 +2476,157 @@ describe("Цвет доски в настройках", () => {
       "true",
     );
     expect(updates).toHaveLength(1);
+  });
+});
+
+describe("Отображение карточек в настройках проекта", () => {
+  it("показывает четыре переключателя, сохраняет их в проектный ключ и не делает форму dirty", async () => {
+    const project = makeProject("project-1", "Релиз");
+    const invoke = vi.fn<UiOperationInvoker>(
+      simpleInvoke(project, [makeColumn("column-1", "ToDo")]),
+    );
+
+    renderHeader(project, invoke);
+    await openSettings();
+
+    for (const key of ["priority", "due", "subtasks", "showCheckbox"]) {
+      expect(screen.getByTestId(`project-settings-display-${key}`)).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+    }
+
+    fireEvent.click(screen.getByTestId("project-settings-display-priority"));
+
+    expect(screen.getByTestId("project-settings-display-priority")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(
+      JSON.parse(window.localStorage.getItem("kanbaner.ui.cardDisplay.project-1") ?? "{}"),
+    ).toMatchObject({ priority: false, due: true, subtasks: true, showCheckbox: true });
+    expect(invoke).not.toHaveBeenCalledWith("kanbaner.tasks.project.update", expect.anything());
+
+    // Настройка не считается несохранённым доменным изменением.
+    fireEvent.keyDown(screen.getByTestId("project-settings-dialog"), { key: "Escape" });
+
+    expect(screen.queryByTestId("project-settings-dirty-confirm")).toBeNull();
+    expect(screen.queryByTestId("project-settings-dialog")).toBeNull();
+  });
+
+  it("не смешивает настройки разных проектов при A → B → A", async () => {
+    const first = makeProject("project-1", "Первый");
+    const second = makeProject("project-2", "Второй");
+    const invoke: UiOperationInvoker = async (operationId) => {
+      if (operationId === "kanbaner.tasks.project.list") {
+        return ok({ items: [first, second], total: 2, nextOffset: null });
+      }
+
+      if (operationId === "kanbaner.tasks.column.list") {
+        return ok(columnList([]));
+      }
+
+      return ok(null);
+    };
+
+    const view = renderHeader(first, invoke);
+    await openSettings();
+    fireEvent.click(screen.getByTestId("project-settings-display-due"));
+    expect(screen.getByTestId("project-settings-display-due")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    fireEvent.keyDown(screen.getByTestId("project-settings-dialog"), { key: "Escape" });
+
+    view.rerender(
+      <ProjectHeader
+        variant="kanban"
+        route={KANBAN_ROUTE}
+        project={second}
+        summary={null}
+        search=""
+        fallbackTitle="Проекты"
+        invoke={invoke}
+      />,
+    );
+    await openSettings();
+    expect(screen.getByTestId("project-settings-display-due")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    fireEvent.click(screen.getByTestId("project-settings-display-subtasks"));
+    fireEvent.keyDown(screen.getByTestId("project-settings-dialog"), { key: "Escape" });
+
+    view.rerender(
+      <ProjectHeader
+        variant="kanban"
+        route={KANBAN_ROUTE}
+        project={first}
+        summary={null}
+        search=""
+        fallbackTitle="Проекты"
+        invoke={invoke}
+      />,
+    );
+    await openSettings();
+    expect(screen.getByTestId("project-settings-display-due")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(screen.getByTestId("project-settings-display-subtasks")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(
+      JSON.parse(window.localStorage.getItem("kanbaner.ui.cardDisplay.project-2") ?? "{}"),
+    ).toMatchObject({ subtasks: false });
+  });
+
+  it("использует legacy-значение как fallback до первой проектной записи", async () => {
+    // Уникальный project ID: legacy-тест не должен зависеть от snapshot
+    // project-1, оставшегося от других тестов после localStorage.clear().
+    const project = makeProject("project-legacy-fallback", "Релиз");
+    const legacy = { priority: false, due: true, subtasks: true };
+
+    window.localStorage.setItem("kanbaner.ui.cardDisplay", JSON.stringify(legacy));
+    const invoke = vi.fn<UiOperationInvoker>(simpleInvoke(project, []));
+
+    renderHeader(project, invoke);
+    await openSettings();
+
+    // До клика все четыре значения берутся из legacy; отсутствующий в старой
+    // записи showCheckbox нормализуется как включённый.
+    expect(screen.getByTestId("project-settings-display-priority")).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+    expect(screen.getByTestId("project-settings-display-due")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(screen.getByTestId("project-settings-display-subtasks")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(screen.getByTestId("project-settings-display-showCheckbox")).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(
+      window.localStorage.getItem("kanbaner.ui.cardDisplay.project-legacy-fallback"),
+    ).toBeNull();
+
+    fireEvent.click(screen.getByTestId("project-settings-display-due"));
+
+    // Проектная запись фиксирует весь набор значений, а не только изменённое
+    // поле; legacy-ключ остаётся нетронутым.
+    expect(
+      JSON.parse(
+        window.localStorage.getItem("kanbaner.ui.cardDisplay.project-legacy-fallback") ?? "{}",
+      ),
+    ).toEqual({ priority: false, due: false, subtasks: true, showCheckbox: true });
+    expect(JSON.parse(window.localStorage.getItem("kanbaner.ui.cardDisplay") ?? "{}")).toEqual(
+      legacy,
+    );
   });
 });
