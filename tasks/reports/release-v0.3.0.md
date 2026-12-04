@@ -73,10 +73,9 @@ Chromium.
       пользовательских ресурсов/search.
 - [ ] Online `.backup()` активного provider и offline restore в новый каталог.
 - [ ] Установка и production build из архива исходников release HEAD.
-- [x] Проверка отсутствия секретов в дереве и истории: high-confidence token и
-      private-key markers не найдены; tracked SQLite/WAL/SHM/data/backups нет.
-      Единственный env-подобный путь — `.env.example`. Dedicated `gitleaks`
-      недоступен; это ограничение проверки.
+- [ ] Независимая проверка отсутствия секретов в дереве и истории. Зафиксировать
+      tracked sensitive paths и high-confidence markers без вывода значений;
+      если dedicated scanner недоступен, явно указать это ограничение.
 - [ ] Независимое release review. Первое ревью нашло medium в таблице следующей
       development-версии; исправлено на `0.4.0-dev.0`, нужно повторное approve.
 
