@@ -87,4 +87,12 @@ production smoke.
 - Сохраняются преэкзистинг Turbopack warnings о dynamic filesystem tracing.
 - При независимой проверке KAN-080 однажды наблюдался флак `notes.spec.ts:480`
   (гонка ввода BlockNote), не связанный с релизным объёмом; изолированный и
-  полный повторы зелёные.
+  полный повторы зелёные. Проверка выполнялась в чистом worktree
+  `.worktrees/kan-080-verify` на коммите `2c49ed3`, а не в основном checkout, где
+  `apps/web/e2e/notes.spec.ts` изменён и не закоммичен. Релизные проверки также
+  выполняются только в чистом worktree `.worktrees/release-0.4.0`.
+- Независимое review отметило optional low: порог
+  `cardOnlyCheckboxBox.height - cardWithoutFooterBox.height >= 24` в
+  `apps/web/e2e/card-display.spec.ts:890` можно привязать к измеренной высоте
+  footer. Осознанно не меняется в релизе, чтобы не инвалидировать идущие
+  проверки; assertion сохранён и соответствует новой высоте ряда 24 px.
