@@ -405,18 +405,18 @@ test.describe("настройки отображения карточек про
       return;
     }
 
-    // 40 px target и 20 px checkbox.
-    expect(targetBox.width).toBeGreaterThanOrEqual(40);
-    expect(targetBox.height).toBeGreaterThanOrEqual(40);
-    expect(inputBox.width).toBeCloseTo(20, 0);
-    expect(inputBox.height).toBeCloseTo(20, 0);
+    // 24 px target и 16 px checkbox.
+    expect(targetBox.width).toBeGreaterThanOrEqual(24);
+    expect(targetBox.height).toBeGreaterThanOrEqual(24);
+    expect(inputBox.width).toBeCloseTo(16, 0);
+    expect(inputBox.height).toBeCloseTo(16, 0);
 
     // Один ряд: metadata слева, target справа, vertical centers совпадают.
     expect(
       Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
     ).toBeLessThanOrEqual(1);
-    // Высота ряда определяется 40 px target, а не суммой двух строк.
-    expect(footerBox.height).toBe(40);
+    // Высота ряда — 24 px target, без второй строки.
+    expect(footerBox.height).toBe(24);
     expect(metadataBox.x).toBeGreaterThanOrEqual(cardBox.x);
     expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(targetBox.x + 1);
     expect(targetBox.x + targetBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 12);
@@ -509,17 +509,17 @@ test.describe("настройки отображения карточек про
       return;
     }
 
-    // 40 px target и 20 px checkbox.
-    expect(targetBox.width).toBeGreaterThanOrEqual(40);
-    expect(targetBox.height).toBeGreaterThanOrEqual(40);
-    expect(inputBox.width).toBeCloseTo(20, 0);
-    expect(inputBox.height).toBeCloseTo(20, 0);
+    // 24 px target и 16 px checkbox.
+    expect(targetBox.width).toBeGreaterThanOrEqual(24);
+    expect(targetBox.height).toBeGreaterThanOrEqual(24);
+    expect(inputBox.width).toBeCloseTo(16, 0);
+    expect(inputBox.height).toBeCloseTo(16, 0);
 
     // Общий ряд: metadata слева, target справа, центры совпадают.
     expect(
       Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
     ).toBeLessThanOrEqual(1);
-    expect(footerBox.height).toBe(40);
+    expect(footerBox.height).toBe(24);
     expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(targetBox.x + 1);
     expect(footerBox.x + footerBox.width - (targetBox.x + targetBox.width)).toBeLessThanOrEqual(1);
     expect(metadataBox.y + metadataBox.height).toBeLessThanOrEqual(
@@ -577,7 +577,7 @@ test.describe("настройки отображения карточек про
       return;
     }
 
-    expect(footerBox.height).toBe(40);
+    expect(footerBox.height).toBe(24);
     expect(
       Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
     ).toBeLessThanOrEqual(1);
@@ -797,7 +797,7 @@ test.describe("настройки отображения карточек про
       return;
     }
 
-    expect(footerWithCheckboxBox.height).toBe(40);
+    expect(footerWithCheckboxBox.height).toBe(24);
     expect(
       Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
     ).toBeLessThanOrEqual(1);
@@ -826,7 +826,7 @@ test.describe("настройки отображения карточек про
       return;
     }
 
-    // 24 px metadata без зарезервированного места под 40 px галочку.
+    // 24 px metadata: скрытая галочка не добавляет лишней высоты.
     expect(footerWithoutCheckboxBox.height).toBe(24);
     await expectNoHorizontalOverflow(page);
 
@@ -856,7 +856,7 @@ test.describe("настройки отображения карточек про
       return;
     }
 
-    expect(footerOnlyCheckboxBox.height).toBe(40);
+    expect(footerOnlyCheckboxBox.height).toBe(24);
     expect(
       footerOnlyCheckboxBox.x +
         footerOnlyCheckboxBox.width -
@@ -887,7 +887,7 @@ test.describe("настройки отображения карточек про
       return;
     }
 
-    expect(cardOnlyCheckboxBox.height - cardWithoutFooterBox.height).toBeGreaterThanOrEqual(40);
+    expect(cardOnlyCheckboxBox.height - cardWithoutFooterBox.height).toBeGreaterThanOrEqual(24);
     await expectNoHorizontalOverflow(page);
   });
 
