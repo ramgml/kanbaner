@@ -1,6 +1,6 @@
 # Release v0.4.0
 
-Статус: **подготовка**. Дата: 2026-12-04. Release-ветка: `release/0.4.0`.
+Статус: **готов к публикации**. Дата: 2026-12-04. Release-ветка: `release/0.4.0`.
 Version commit: `56802402d9616860ba41bc3ea604bf935a1ee615`
 (`chore: release v0.4.0`).
 
@@ -63,14 +63,53 @@ Chromium. Waiver для `0.3.0` на этот релиз не распростр
       dependencies и полный `pnpm check` зелёные; 23 версионных файла, lockfile
       не изменился. **164 test files / 2356 tests**, build ok.
       Deprecated-зависимостей и unmet peer dependencies не обнаружено.
-- [ ] Независимый контроль release HEAD: frozen install, полный `pnpm check`,
-      imports, composition, native SQLite и полный production Playwright.
-- [ ] Независимый tester: миграции на чистой базе и повторный запуск;
-      health/6 plugins, graceful shutdown и WAL checkpoint, FTS5/unicode61.
-- [ ] Обновление копии данных с `v0.3.0` (marker project/task/note + search hits).
-- [ ] Online `.backup()` активного provider и offline restore в новый каталог.
-- [ ] Установка и production build из архива; отсутствие секретов.
-- [ ] Независимое release review.
+- [x] Независимый контроль `6b3e822`: чистая установка (897 пакетов, downloaded
+      0), frozen install strict peers, полный `pnpm check` — **164 test files /
+      2356 tests**, build ok; `check:imports`, `check:composition`,
+      `test:sqlite` зелёные; полный production Playwright **197/197 без флаков**.
+      Lockfile sha256 неизменен, unmet peer dependencies нет. Последующий
+      `74734fc` меняет только `CHANGELOG.md` и этот отчёт (подтверждено diff).
+- [x] Независимый tester: миграции на чистой базе и повторный запуск зелёные;
+      health/6 plugins (tasks, projects, notes, search, opencode `0.4.0`, fixture
+      `1.0.0`), 2 миграции без повторного применения, graceful shutdown и WAL
+      checkpoint. Native `better-sqlite3` 13.0.3 / SQLite 3.53.4:
+      integrity/quick/foreign-key checks ok. FTS5/unicode61 проверен русскими
+      маркерами, `Ω`, префиксным запросом и negative control.
+- [x] Обновление копии данных с `v0.3.0`: предыдущий релиз развёрнут из
+      `git archive` тега (живой production runtime не использовался), marker
+      project/task/note созданы через публичный API; после двух запусков `0.4.0`
+      ресурсы и ID сохранены, search возвращает 2 ожидаемых hits, integrity ok.
+- [x] Online `.backup()` активного provider: **122880 bytes / 30 pages**,
+      integrity ok, sha256
+      `5567ec59edd579fb256ab2fe5364e58bcc6b740c15e97ddbf6152643fecbd4a2`;
+      независимый readonly check зелёный. Offline restore в новый каталог
+      успешен; после запуска ресурсы и 2 search hits сохранены.
+- [x] Archive precheck `6b3e822`: **1857607 bytes**, sha256
+      `72f7de651dd4aaa8e4f91e375753d75d8bb3173496b40c7f29616725d4d380f3`.
+      Frozen install strict peers, native SQLite/FTS5 и production build из
+      распакованного архива зелёные; lockfile не изменился, node_modules,
+      реальные env/data/secrets в архиве отсутствуют, только template-пример
+      переменных. Финальный архив собирается от annotated tag отдельно.
+- [x] Проверка секретов: dedicated **gitleaks v8.30.1** (Docker) по всей истории
+      и по распакованному архиву — 2 findings, оба false positive на литеральных
+      тестовых `idempotencyKey` (`bus.test.ts:167`, `operations.test.ts:252`).
+      Собственный high-confidence scan: 895 tracked files, 556 commits / 2893
+      unique blobs, 0 marker-hits; sensitive-путь только шаблон переменных с
+      placeholder-значениями.
+- [x] Независимое release review: **approve**, blocker/high/medium нет.
+      Два low исправлены в `74734fc` (раздел `### Migrations` в CHANGELOG и
+      уточнение про чистый worktree в отчёте); optional low про порог высоты
+      карточки оставлен как follow-up, чтобы не инвалидировать проверки.
+
+### Замечания, не блокирующие релиз
+
+- Единственный deprecated-пакет lockfile — pinned devDependency `eslint@9.39.5`;
+  он не добавлен релизом `0.4.0` и не влияет на install/build/test.
+- `pnpm outdated` показывает доступные minor-обновления (например
+  `better-sqlite3` 13.0.3 → 13.2.0, `@playwright/test` 1.65.0 → 1.65.2);
+  обновление зависимостей не входит в релизный объём.
+- gitleaks запускался из Docker-образа `zricethezav/gitleaks:latest`; его digest
+  не закреплён в проекте, а собственный scan не заменяет entropy-эвристики.
 
 ## Публикация
 
