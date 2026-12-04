@@ -1,0 +1,137 @@
+# Release v0.4.0
+
+Статус: **готов к публикации**. Дата: 2026-12-04. Release-ветка: `release/0.4.0`.
+Version commit: `56802402d9616860ba41bc3ea604bf935a1ee615`
+(`chore: release v0.4.0`).
+
+## Решение и границы
+
+Пользователь запросил выпуск текущего development-среза `0.4.0-dev.0` как
+стабильного `0.4.0`. Предыдущий стабильный тег — `v0.3.0`; release создан от
+`dev=3c0aabf0453f568fffa9d724d9f4b97bc94d0b40`.
+
+Релизный объём составляет завершённая задача:
+
+- KAN-080 — компактный чекбокс выбора на канбан-карточке: input 16×16 px,
+  кликабельный label 24×24 px, нижний ряд карточки 24 px.
+
+Задача находится в `done` и влита в `dev` (merge
+`2c49ed361cdeb01ea89a94810ebf3d026519090b`). Новые возможности в release-ветку
+не добавляются; разрешены только версии, changelog, release-документация и
+исправления найденных release-дефектов.
+
+Незакоммиченные изменения основного checkout в `README.md`,
+`apps/web/e2e/notes.spec.ts` и shell-файлах не входят в release.
+
+## Windows waiver
+
+По явному решению пользователя от 2026-12-04 именно для `0.4.0` установка,
+production build, нативный `better-sqlite3`, миграции и E2E на Windows **не
+выполняются**. Это зафиксировано в changelog и не отменяет Windows как целевую
+ОС. Обязательными для данного выпуска остаются полные проверки на Linux и в
+Chromium. Waiver для `0.3.0` на этот релиз не распространялся и был запрошен
+отдельно после завершения KAN-080.
+
+## Версии
+
+- Корневой `package.json`, приложение и все private workspace packages: `0.4.0`.
+- Production built-in plugin manifests: `0.4.0`; fixture-манифест остаётся
+  `1.0.0`.
+- `kanbaner.projects` требует `kanbaner.tasks` `^0.4.0`.
+- `packages/opencode/src/mcp-server.ts` и `packages/mcp/src/server.ts` сообщают
+  `0.4.0`.
+- Plugin Contract остаётся `v1`, Host API — `1.0.0`.
+- После обратного merge в `dev` следующая development-версия будет
+  `0.5.0-dev.0`.
+
+## Changelog и миграции
+
+- Добавлена секция `[0.4.0] - 2026-12-04`; ссылки `[Unreleased]`, `[0.4.0]`
+  обновлены.
+- Схема SQLite и миграции не менялись относительно `0.3.0`; новых миграций нет.
+- Обновление: online backup через Storage Provider, остановка приложения,
+  установка и запуск `0.4.0`.
+- Offline restore выполняется только на остановленном приложении и только в
+  новый каталог данных. Откат — предыдущая версия с backup в новом каталоге;
+  автоматического downgrade нет.
+
+## Проверки подготовки
+
+Проверки выполняются на pinned Node.js `24.22.2` и pnpm `12.18.0`.
+
+- [x] Version worker `5680240`: frozen lockfile install со strict peer
+      dependencies и полный `pnpm check` зелёные; 23 версионных файла, lockfile
+      не изменился. **164 test files / 2356 tests**, build ok.
+      Deprecated-зависимостей и unmet peer dependencies не обнаружено.
+- [x] Независимый контроль `6b3e822`: чистая установка (897 пакетов, downloaded
+      0), frozen install strict peers, полный `pnpm check` — **164 test files /
+      2356 tests**, build ok; `check:imports`, `check:composition`,
+      `test:sqlite` зелёные; полный production Playwright **197/197 без флаков**.
+      Lockfile sha256 неизменен, unmet peer dependencies нет. Последующий
+      `74734fc` меняет только `CHANGELOG.md` и этот отчёт (подтверждено diff).
+- [x] Независимый tester: миграции на чистой базе и повторный запуск зелёные;
+      health/6 plugins (tasks, projects, notes, search, opencode `0.4.0`, fixture
+      `1.0.0`), 2 миграции без повторного применения, graceful shutdown и WAL
+      checkpoint. Native `better-sqlite3` 13.0.3 / SQLite 3.53.4:
+      integrity/quick/foreign-key checks ok. FTS5/unicode61 проверен русскими
+      маркерами, `Ω`, префиксным запросом и negative control.
+- [x] Обновление копии данных с `v0.3.0`: предыдущий релиз развёрнут из
+      `git archive` тега (живой production runtime не использовался), marker
+      project/task/note созданы через публичный API; после двух запусков `0.4.0`
+      ресурсы и ID сохранены, search возвращает 2 ожидаемых hits, integrity ok.
+- [x] Online `.backup()` активного provider: **122880 bytes / 30 pages**,
+      integrity ok, sha256
+      `5567ec59edd579fb256ab2fe5364e58bcc6b740c15e97ddbf6152643fecbd4a2`;
+      независимый readonly check зелёный. Offline restore в новый каталог
+      успешен; после запуска ресурсы и 2 search hits сохранены.
+- [x] Archive precheck `6b3e822`: **1857607 bytes**, sha256
+      `72f7de651dd4aaa8e4f91e375753d75d8bb3173496b40c7f29616725d4d380f3`.
+      Frozen install strict peers, native SQLite/FTS5 и production build из
+      распакованного архива зелёные; lockfile не изменился, node_modules,
+      реальные env/data/secrets в архиве отсутствуют, только template-пример
+      переменных. Финальный архив собирается от annotated tag отдельно.
+- [x] Проверка секретов: dedicated **gitleaks v8.30.1** (Docker) по всей истории
+      и по распакованному архиву — 2 findings, оба false positive на литеральных
+      тестовых `idempotencyKey` (`bus.test.ts:167`, `operations.test.ts:252`).
+      Собственный high-confidence scan: 895 tracked files, 556 commits / 2893
+      unique blobs, 0 marker-hits; sensitive-путь только шаблон переменных с
+      placeholder-значениями.
+- [x] Независимое release review: **approve**, blocker/high/medium нет.
+      Два low исправлены в `74734fc` (раздел `### Migrations` в CHANGELOG и
+      уточнение про чистый worktree в отчёте); optional low про порог высоты
+      карточки оставлен как follow-up, чтобы не инвалидировать проверки.
+
+### Замечания, не блокирующие релиз
+
+- Единственный deprecated-пакет lockfile — pinned devDependency `eslint@9.39.5`;
+  он не добавлен релизом `0.4.0` и не влияет на install/build/test.
+- `pnpm outdated` показывает доступные minor-обновления (например
+  `better-sqlite3` 13.0.3 → 13.2.0, `@playwright/test` 1.65.0 → 1.65.2);
+  обновление зависимостей не входит в релизный объём.
+- gitleaks запускался из Docker-образа `zricethezav/gitleaks:latest`; его digest
+  не закреплён в проекте, а собственный scan не заменяет entropy-эвристики.
+
+## Публикация
+
+Заполняется после проверок: merge в `main`, annotated tag, обратный merge в
+`dev`, следующая development-версия, GitHub Release, archive/checksum assets и
+production smoke.
+
+## Известные ограничения
+
+- Windows install/build/native SQLite/migrations/E2E не выполняются по waiver
+  именно для `0.4.0`.
+- Публикуются только исходники и checksum; готовых бинарных сборок, npm-пакетов,
+  Docker-образов и автоматического обновления нет.
+- Сохраняются преэкзистинг Turbopack warnings о dynamic filesystem tracing.
+- При независимой проверке KAN-080 однажды наблюдался флак `notes.spec.ts:480`
+  (гонка ввода BlockNote), не связанный с релизным объёмом; изолированный и
+  полный повторы зелёные. Проверка выполнялась в чистом worktree
+  `.worktrees/kan-080-verify` на коммите `2c49ed3`, а не в основном checkout, где
+  `apps/web/e2e/notes.spec.ts` изменён и не закоммичен. Релизные проверки также
+  выполняются только в чистом worktree `.worktrees/release-0.4.0`.
+- Независимое review отметило optional low: порог
+  `cardOnlyCheckboxBox.height - cardWithoutFooterBox.height >= 24` в
+  `apps/web/e2e/card-display.spec.ts:890` можно привязать к измеренной высоте
+  footer. Осознанно не меняется в релизе, чтобы не инвалидировать идущие
+  проверки; assertion сохранён и соответствует новой высоте ряда 24 px.
