@@ -1,6 +1,6 @@
 # Release v0.3.0
 
-Статус: **готов к публикации**. Дата: 2026-12-04. Release-ветка: `release/0.3.0`.
+Статус: **опубликован**. Дата: 2026-12-04. Release-ветка: `release/0.3.0`.
 Version commit: `abebed35c33779e9836b0c5022497c60570354b8`
 (`chore: release v0.3.0`).
 
@@ -93,9 +93,37 @@ Chromium.
 
 ## Публикация
 
-Заполняется после проверок: merge в `main`, annotated tag, обратный merge в
-`dev`, следующая development-версия, GitHub Release, archive/checksum assets и
-production smoke.
+- Финальный release HEAD: `b392624a88cc140fe3fbebb476d6292df2854511`.
+- Merge в `main`: **`f4bc84a29c01d7291c4c69b00846e43d6de3f26e`**; tree совпадает
+  с release HEAD, независимый `pnpm check` на `main`: **164 files / 2356 tests**.
+- Annotated tag: **`v0.3.0`**, tag object
+  `7c5203d6e835caf4de82556632bee19d80951b08`, dereferenced commit `f4bc84a`.
+  `origin/main` и tag опубликованы без force-push.
+- Обратный merge в `dev`: **`2b7519aa20ca8f46e8b4cc7f31f8c2aed105af2b`**.
+  Clean dev check: **164 files / 2356 tests**, imports/composition/SQLite зелёные.
+- Следующая development-версия `0.4.0-dev.0`: version commit `2b675cad`,
+  merge **`b1377d9ad4f4806abeb4c807489c5946adbd1265`**; merge queue повторно
+  выполнила полный `pnpm check` на ветке и `dev`.
+- Release-ветка `release/0.3.0` и её worktree удалены после интеграции.
+- GitHub Release: https://github.com/ramgml/kanbaner/releases/tag/v0.3.0 —
+  stable (`isDraft=false`, `isPrerelease=false`), опубликован 2026-12-04.
+- Assets: `kanbaner-0.3.0.tar.gz` (**1852314 bytes**) и
+  `kanbaner-0.3.0.tar.gz.sha256`. Архив создан от annotated tag и прошёл frozen
+  install, native SQLite/FTS5 и production build.
+- SHA-256:
+  **`2b17cb7f7f482fb5699590a4d94f9980f73fd6d41345b9d9debe6c6e72198e27`**.
+  Оба assets скачаны после публикации; checksum и byte-for-byte сравнение
+  совпали с проверенным архивом.
+- Production переключён на чистый tagged worktree
+  `.worktrees/main-release-v0.3.0` (`f4bc84a`). Перед переключением создан online
+  backup `/home/aero/.local/share/kanbaner/backups/production-pre-v0.3.0-f4bc84a-1796369777.sqlite`:
+  **1912832 bytes / 467 pages**, `integrity: ok`; независимый readonly
+  `integrity_check` успешен. Backup hook не завершил процесс сам, поэтому
+  backup-сервер остановлен отдельным graceful SIGTERM (`shutdown complete`).
+- Production Chromium smoke: health/plugins/kanban/favicon — 200; tasks,
+  projects, notes, search и opencode имеют версию `0.3.0`, fixture — `1.0.0`.
+  Priority select остаётся сфокусирован после mouse-up; существующие title и
+  priority не изменились, page errors нет. Runtime worktree сохранён.
 
 ## Известные ограничения
 
