@@ -68,14 +68,25 @@ Chromium.
       imports, composition, native SQLite и полный production Playwright.
       Результат: **164 test files / 2356 tests**, **197/197 E2E**, build ok.
       Последующие изменения ограничены release-документацией.
-- [ ] Миграции на чистой базе, повторный запуск и native SQLite/FTS5 smoke.
-- [ ] Обновление копии данных с предыдущего тега `v0.2.0` и проверка
-      пользовательских ресурсов/search.
-- [ ] Online `.backup()` активного provider и offline restore в новый каталог.
-- [ ] Установка и production build из архива исходников release HEAD.
-- [ ] Независимая проверка отсутствия секретов в дереве и истории. Зафиксировать
-      tracked sensitive paths и high-confidence markers без вывода значений;
-      если dedicated scanner недоступен, явно указать это ограничение.
+- [x] Независимый tester: миграции на чистой базе и повторный запуск зелёные;
+      health/6 plugins в обоих запусках, graceful shutdown и WAL checkpoint.
+      Native `better-sqlite3` 13.0.3: integrity/quick/foreign-key checks ok.
+      FTS5/unicode61 проверен русскими маркерами, `Ω` и префиксным запросом.
+- [x] Обновление копии данных с `v0.2.0`: marker project/task/note созданы через
+      публичный API предыдущего релиза; после двух запусков `0.3.0` ресурсы и ID
+      сохранены, search возвращает 2 ожидаемых hits. Pristine integrity ok.
+- [x] Online `.backup()` активного provider: **122880 bytes / 30 pages**,
+      integrity ok; независимый readonly check зелёный. Offline restore в новый
+      каталог успешен; после запуска ресурсы сохранены, search снова 2 hits.
+- [x] Установка и production build из архива `f19e069`: **1851890 bytes**,
+      sha256 `5285e198d4b7d09b0c021cc40f3981ec17df8214abb0cd4564b46b96dbd01536`.
+      Frozen install strict peers, native SQLite/FTS5 и build зелёные; lockfile
+      не изменился, deprecated/unmet peers не найдены, секреты не копировались.
+- [x] Независимая проверка секретов: 892 tracked files, 543 commits / 2833
+      unique blobs; high-confidence markers не найдены. Единственный sensitive
+      path — пустой/placeholder `.env.example`, archive содержит только его.
+      Dedicated `gitleaks`/`trufflehog`/`detect-secrets`/`git-secrets`
+      недоступны; собственный scan не эквивалентен entropy-эвристикам gitleaks.
 - [ ] Независимое release review. Первое ревью нашло medium в таблице следующей
       development-версии; исправлено на `0.4.0-dev.0`, нужно повторное approve.
 
@@ -91,3 +102,5 @@ production smoke.
 - Публикуются только исходники и checksum; готовых бинарных сборок, npm-пакетов,
   Docker-образов и автоматического обновления нет.
 - Сохраняются преэкзистинг Turbopack warnings о dynamic filesystem tracing.
+- Dedicated secret-scanner недоступен; независимый high-confidence scan не
+  заменяет entropy-эвристики и полную allowlist-конфигурацию gitleaks.
