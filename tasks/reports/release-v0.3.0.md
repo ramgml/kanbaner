@@ -1,6 +1,6 @@
 # Release v0.3.0
 
-Статус: **подготовка**. Дата: 2026-12-04. Release-ветка: `release/0.3.0`.
+Статус: **готов к публикации**. Дата: 2026-12-04. Release-ветка: `release/0.3.0`.
 Version commit: `abebed35c33779e9836b0c5022497c60570354b8`
 (`chore: release v0.3.0`).
 
@@ -87,8 +87,9 @@ Chromium.
       path — пустой/placeholder `.env.example`, archive содержит только его.
       Dedicated `gitleaks`/`trufflehog`/`detect-secrets`/`git-secrets`
       недоступны; собственный scan не эквивалентен entropy-эвристикам gitleaks.
-- [ ] Независимое release review. Первое ревью нашло medium в таблице следующей
-      development-версии; исправлено на `0.4.0-dev.0`, нужно повторное approve.
+- [x] Независимое release review: **approve**, blocker/high/medium-замечаний
+      нет. Прежнее medium в таблице следующей development-версии исправлено на
+      `0.4.0-dev.0`; статусы проверок соответствуют доказательствам tester.
 
 ## Публикация
 
