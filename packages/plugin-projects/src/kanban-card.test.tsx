@@ -142,8 +142,8 @@ describe("KanbanCard", () => {
     const metadata = screen.getByTestId("kanban-card-metadata-task-1");
 
     expect(checkbox).toBeChecked();
-    expect(checkbox).toHaveClass("size-5");
-    expect(hitTarget).toHaveClass("size-10");
+    expect(checkbox).toHaveClass("size-4");
+    expect(hitTarget).toHaveClass("size-6");
     // Чекбокс вынесен из header-controls в общий нижний ряд с metadata.
     expect(screen.queryByTestId("kanban-card-controls-task-1")).not.toContainElement(hitTarget);
     expect(footer).toContainElement(metadata);

@@ -5509,7 +5509,7 @@ test.describe("канбан в production shell", () => {
           .locator(`[data-testid="kanban-card-metadata-${taskId}"]`),
       ).toHaveCount(1);
       expect(targetBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 1);
-      expect(footerBox.height).toBe(40);
+      expect(footerBox.height).toBe(24);
       expect(
         Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
       ).toBeLessThanOrEqual(1);
@@ -5578,16 +5578,16 @@ test.describe("канбан в production shell", () => {
         }
       }
 
-      // Кликабельные цели: заголовок/меню — не меньше 40 px, чекбокс — 20 px
-      // внутри 40 px label.
+      // Кликабельные цели: заголовок/меню — не меньше 40 px, чекбокс — 16 px
+      // внутри 24 px label.
       expect(titleBox.width).toBeGreaterThanOrEqual(40);
       expect(titleBox.height).toBeGreaterThanOrEqual(40);
       expect(menuBox.width).toBeGreaterThanOrEqual(40);
       expect(menuBox.height).toBeGreaterThanOrEqual(40);
-      expect(targetBox.width).toBeGreaterThanOrEqual(40);
-      expect(targetBox.height).toBeGreaterThanOrEqual(40);
-      expect(checkboxBox.width).toBe(20);
-      expect(checkboxBox.height).toBe(20);
+      expect(targetBox.width).toBeGreaterThanOrEqual(24);
+      expect(targetBox.height).toBeGreaterThanOrEqual(24);
+      expect(checkboxBox.width).toBe(16);
+      expect(checkboxBox.height).toBe(16);
     });
 
     test("меню не меняет карточку, не обрезается колонкой, clamp и закрытие при scroll", async ({
@@ -6716,7 +6716,7 @@ test.describe("канбан в production shell", () => {
         })
         .toBe(true);
     });
-    test("интерактивные элементы карточки не меньше 40 px", async ({ page }) => {
+    test("заголовок и меню карточки не меньше 40 px, чекбокс компактный", async ({ page }) => {
       const projectTitle = uniqueTitle("Проект hit targets");
       const taskTitle = uniqueTitle(
         "Карточка hit targets с очень длинным заголовком который должен переноситься вокруг элементов управления и занимать освободившееся место",
@@ -6757,10 +6757,10 @@ test.describe("канбан в production shell", () => {
         .boundingBox();
       const checkboxBox = await page.getByTestId(`kanban-bulk-check-${taskId}`).boundingBox();
 
-      expect(checkboxTargetBox?.width).toBe(40);
-      expect(checkboxTargetBox?.height).toBe(40);
-      expect(checkboxBox?.width).toBe(20);
-      expect(checkboxBox?.height).toBe(20);
+      expect(checkboxTargetBox?.width).toBe(24);
+      expect(checkboxTargetBox?.height).toBe(24);
+      expect(checkboxBox?.width).toBe(16);
+      expect(checkboxBox?.height).toBe(16);
       await expect(page.getByTestId(`kanban-drag-${taskId}`)).toHaveCount(0);
 
       const titleBox = await page.getByTestId(`kanban-open-${taskId}`).boundingBox();
@@ -6786,7 +6786,7 @@ test.describe("канбан в production shell", () => {
       ) {
         expect(menuBox.x + menuBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 13);
         // Metadata и target — общий ряд, прижатый к правому нижнему краю.
-        expect(footerBox.height).toBe(40);
+        expect(footerBox.height).toBe(24);
         expect(
           Math.abs(
             metadataBox.y +

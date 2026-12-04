@@ -832,7 +832,7 @@ export function KanbanCard({
           {cardDisplay.showCheckbox ? (
             <label
               data-testid={`kanban-bulk-check-target-${task.id}`}
-              className="ml-auto flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-accent"
+              className="ml-auto flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-accent"
               title="Выбрать задачу"
             >
               <input
@@ -848,7 +848,7 @@ export function KanbanCard({
                   // Клик по выбору не открывает карточку и не начинает drag.
                   event.stopPropagation();
                 }}
-                className="size-5 cursor-pointer accent-[var(--primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed"
+                className="size-4 cursor-pointer accent-[var(--primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed"
               />
             </label>
           ) : null}
