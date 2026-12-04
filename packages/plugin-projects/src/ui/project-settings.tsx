@@ -17,7 +17,14 @@ import {
   type TaskColumn,
   type TaskColumnType,
 } from "@kanbaner/plugin-tasks/contract";
-import { LoadingState, ModalDialog, type UiOperationInvoker } from "@kanbaner/task-ui";
+import {
+  LoadingState,
+  ModalDialog,
+  setCardDisplay,
+  useCardDisplay,
+  type CardDisplaySettings,
+  type UiOperationInvoker,
+} from "@kanbaner/task-ui";
 
 import {
   BOARD_COLOR_OPTIONS,
@@ -58,6 +65,22 @@ type ColumnsRefreshResult =
 
 /** Сколько нужно сдвинуть указатель, чтобы начать перетаскивание строки. */
 const DRAG_THRESHOLD = 8;
+
+/**
+ * Browser-local переключатели полей карточки. Порядок фиксирован, ключи
+ * совпадают с полями `CardDisplaySettings`, а сохранение идёт в
+ * project-specific запись без доменной команды `project.update`.
+ */
+const CARD_DISPLAY_TOGGLES: readonly {
+  readonly key: keyof CardDisplaySettings;
+  readonly label: string;
+  readonly hint: string;
+}[] = [
+  { key: "priority", label: "Приоритет", hint: "Иконка приоритета на карточке" },
+  { key: "due", label: "Срок", hint: "Иконка срока выполнения" },
+  { key: "subtasks", label: "Подзадачи", hint: "Число подзадач на карточке" },
+  { key: "showCheckbox", label: "Галочка выбора", hint: "Массовый выбор задач на доске" },
+];
 
 const actionButtonClass =
   "inline-flex min-h-10 items-center gap-1.5 rounded-md border border-border bg-background px-3 text-sm font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 xl:min-h-8";
@@ -222,6 +245,10 @@ export function ProjectSettingsButton({
 
   const [dirtyConfirm, setDirtyConfirm] = useState(false);
   const [projectFocusRequest, setProjectFocusRequest] = useState(0);
+
+  // Отображение карточки живёт только в localStorage этого проекта: смена
+  // переключателя не делает доменную форму dirty и не шлёт project.update.
+  const cardDisplay = useCardDisplay(project.id);
 
   const projectVersionRef = useRef(project.version);
   const projectGuardRef = useRef(false);
@@ -1574,6 +1601,63 @@ export function ProjectSettingsButton({
                       {projectColorNotice}
                     </p>
                   )}
+                </div>
+              </section>
+
+              <section
+                aria-labelledby="project-settings-display-heading"
+                data-testid="project-settings-display"
+                className="flex flex-col gap-2 rounded-lg border border-border/70 bg-background/60 p-3"
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h3
+                    id="project-settings-display-heading"
+                    className="m-0 text-sm font-semibold tracking-tight"
+                  >
+                    Отображение карточек
+                  </h3>
+                  <p className="m-0 text-xs text-muted-foreground">
+                    Хранится в этом браузере для текущего проекта.
+                  </p>
+                </div>
+
+                <div className="flex flex-col gap-1.5">
+                  {CARD_DISPLAY_TOGGLES.map((toggle) => {
+                    const enabled = cardDisplay[toggle.key];
+
+                    return (
+                      <div
+                        key={toggle.key}
+                        className="flex items-center justify-between gap-3 rounded-md border border-border/70 bg-background px-2 py-1.5"
+                      >
+                        <div className="flex min-w-0 flex-col gap-0.5">
+                          <span className="text-xs font-medium">{toggle.label}</span>
+                          <span className="text-[11px] text-muted-foreground">{toggle.hint}</span>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          aria-label={toggle.label}
+                          title={toggle.label}
+                          data-testid={`project-settings-display-${toggle.key}`}
+                          onClick={() => {
+                            setCardDisplay(project.id, { ...cardDisplay, [toggle.key]: !enabled });
+                          }}
+                          className={`relative inline-flex min-h-10 w-12 shrink-0 items-center rounded-full border px-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 xl:min-h-8 ${
+                            enabled ? "border-primary bg-primary" : "border-border bg-muted"
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`block size-4 rounded-full bg-background shadow transition-transform ${
+                              enabled ? "translate-x-5" : "translate-x-0"
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </section>
 

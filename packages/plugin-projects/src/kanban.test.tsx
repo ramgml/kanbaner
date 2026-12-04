@@ -12,6 +12,7 @@ import {
   type TaskColumn,
   type TaskStatus,
 } from "@kanbaner/plugin-tasks/contract";
+import { CARD_DISPLAY_DEFAULT, setCardDisplay } from "@kanbaner/task-ui";
 import type { UiOperationInvoker, UiOperationResult } from "@kanbaner/task-ui";
 
 import { KanbanView, isFreshReloadOutcome } from "./ui/kanban-view.tsx";
@@ -528,6 +529,64 @@ function clickCardAction(taskId: string, name: string): void {
   fireEvent.click(within(menu).getByRole("menuitem", { name }));
 }
 
+/**
+ * Публичный путь перемещения между колонками после сворачивания меню
+ * карточки до трёх пунктов: модалка задачи.
+ */
+async function moveCardViaModal(taskId: string, columnTitle: string): Promise<void> {
+  fireEvent.click(screen.getByTestId(`kanban-open-${taskId}`));
+
+  const select = await screen.findByTestId("kanban-modal-move-field");
+
+  await waitFor(() => {
+    expect(within(select).getByRole("option", { name: columnTitle })).toBeInTheDocument();
+  });
+
+  const option = within(select).getByRole("option", { name: columnTitle });
+
+  fireEvent.change(select, { target: { value: (option as HTMLOptionElement).value } });
+  fireEvent.click(screen.getByTestId("kanban-modal-move"));
+}
+
+/**
+ * Второй публичный путь между колонками — drag-and-drop. В jsdom нет
+ * геометрии, поэтому точка сброса указывает на контейнер целевой колонки, а
+ * append определяется отсутствием карточки под курсором.
+ */
+function dragCardToColumn(taskId: string, targetStatus: TaskStatus): void {
+  const card = screen.getByTestId(`kanban-card-${taskId}`);
+  const column = screen.getByTestId(`kanban-column-${targetStatus}`);
+  const hadElementFromPoint = "elementFromPoint" in document;
+  const original = document.elementFromPoint;
+
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: () => column,
+  });
+
+  try {
+    fireEvent.pointerDown(card, {
+      pointerType: "mouse",
+      button: 0,
+      isPrimary: true,
+      pointerId: 1,
+      clientX: 10,
+      clientY: 10,
+    });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 120, clientY: 120 });
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 120, clientY: 120 });
+  } finally {
+    if (hadElementFromPoint) {
+      Object.defineProperty(document, "elementFromPoint", {
+        configurable: true,
+        value: original,
+      });
+    } else {
+      delete (document as unknown as { elementFromPoint?: unknown }).elementFromPoint;
+    }
+  }
+}
+
 beforeEach(() => {
   window.history.replaceState(null, "", "/view/kanban");
   resetKanbanQueryForTests("");
@@ -578,14 +637,28 @@ describe("KanbanView", () => {
     const parentCard = screen.getByTestId("kanban-card-parent");
 
     expect(parentCard).toHaveTextContent("Родитель");
-    expect(parentCard).toHaveTextContent("Высокий");
-    expect(parentCard).toHaveTextContent("10.01.2030");
+    expect(parentCard).not.toHaveTextContent("Высокий");
+    expect(parentCard).not.toHaveTextContent("10.01.2030");
+    expect(screen.getByTestId("kanban-priority-parent")).toHaveAttribute(
+      "aria-label",
+      "Приоритет: Высокий",
+    );
+    expect(screen.getByTestId("kanban-due-parent")).toHaveAttribute(
+      "aria-label",
+      "Срок 10.01.2030",
+    );
     expect(parentCard).toHaveTextContent("release");
     await waitFor(() => {
-      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveTextContent("Подзадачи: 1");
+      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveAttribute(
+        "aria-label",
+        "Подзадачи: 1",
+      );
     });
     await waitFor(() => {
-      expect(screen.getByTestId("kanban-subtasks-child")).toHaveTextContent("Подзадачи: 0");
+      expect(screen.getByTestId("kanban-subtasks-child")).toHaveAttribute(
+        "aria-label",
+        "Подзадачи: 0",
+      );
     });
     expect(cardTitles("todo")).toEqual(["Задача todo-task"]);
   });
@@ -823,7 +896,7 @@ describe("KanbanView", () => {
     });
   });
 
-  it("перемещает через меню с expectedVersion, статусом и позицией", async () => {
+  it("перемещает через модалку задачи и переставляет в конец меню карточки", async () => {
     const board: FakeBoard = {
       projects: [project],
       tasks: ["a", "b", "c"].map((id, index) =>
@@ -832,12 +905,18 @@ describe("KanbanView", () => {
     };
     const operations = createOperations(board);
 
-    render(<KanbanView invoke={operations.invoke} />);
+    render(
+      <>
+        <KanbanView invoke={operations.invoke} />
+        <TaskOverlay invoke={operations.invoke} pathname="/view/kanban" />
+      </>,
+    );
 
     await screen.findByTestId("kanban-card-a");
     expect(cardTitles("todo")).toEqual(["a", "b", "c"]);
 
-    clickCardAction("a", "Ниже");
+    // Реальный пункт меню карточки — перестановка в конец своей колонки.
+    clickCardAction("a", "В конец");
 
     await waitFor(() => {
       const lastMove = operations.calls
@@ -848,15 +927,16 @@ describe("KanbanView", () => {
         id: "a",
         expectedVersion: 1,
         status: "todo",
-        position: 1,
+        position: 2,
       });
     });
 
     await waitFor(() => {
-      expect(cardTitles("todo")).toEqual(["b", "a", "c"]);
+      expect(cardTitles("todo")).toEqual(["b", "c", "a"]);
     });
 
-    clickCardAction("c", "Переместить в Готово");
+    // Перенос между колонками — через модалку задачи.
+    await moveCardViaModal("c", "Готово (Done)");
 
     await waitFor(() => {
       const lastMove = operations.calls
@@ -866,7 +946,7 @@ describe("KanbanView", () => {
       expect(inputOf(lastMove?.input ?? {})).toMatchObject({
         id: "c",
         expectedVersion: 1,
-        status: "done",
+        columnId: columnIdFor("project-1", "done"),
         position: 0,
       });
     });
@@ -874,6 +954,7 @@ describe("KanbanView", () => {
     await waitFor(() => {
       expect(cardTitles("done")).toEqual(["c"]);
     });
+    expect(cardTitles("todo")).toEqual(["b", "a"]);
   });
 
   it("показывает оптимистичное перемещение и откатывает его при ошибке", async () => {
@@ -892,7 +973,7 @@ describe("KanbanView", () => {
     render(<KanbanView invoke={operations.invoke} />);
 
     await screen.findByTestId("kanban-card-a");
-    clickCardAction("a", "Переместить в Готово");
+    dragCardToColumn("a", "done");
 
     // Карточка сразу в целевой колонке, pending — только на ней.
     expect(
@@ -940,7 +1021,7 @@ describe("KanbanView", () => {
     render(<KanbanView invoke={operations.invoke} />);
 
     await screen.findByTestId("kanban-card-a");
-    clickCardAction("a", "Переместить в Готово");
+    dragCardToColumn("a", "done");
 
     await waitFor(() => {
       expect(screen.getByTestId("kanban-error")).toHaveTextContent(
@@ -1040,16 +1121,16 @@ describe("KanbanView", () => {
 
   it.each([
     {
-      action: "Ниже",
+      action: "В конец",
       taskId: "visible-a",
       expectedPosition: 4,
       expectedFull: ["hidden-before", "hidden-middle", "visible-c", "hidden-after", "visible-a"],
     },
     {
-      action: "Выше",
+      action: "В начало",
       taskId: "visible-c",
-      expectedPosition: 1,
-      expectedFull: ["hidden-before", "visible-c", "visible-a", "hidden-middle", "hidden-after"],
+      expectedPosition: 0,
+      expectedFull: ["visible-c", "hidden-before", "visible-a", "hidden-middle", "hidden-after"],
     },
   ])(
     "«$action» в filtered-колонке относится к видимому порядку при скрытых соседях с обеих сторон",
@@ -1135,7 +1216,7 @@ describe("KanbanView", () => {
       render(<KanbanView invoke={operations.invoke} />);
 
       await screen.findByTestId("kanban-card-mover");
-      clickCardAction("mover", "Переместить в Готово");
+      dragCardToColumn("mover", "done");
 
       await waitFor(() => {
         expect(screen.getByTestId("kanban-count-done")).toHaveTextContent(
@@ -1229,7 +1310,7 @@ describe("KanbanView", () => {
       expect(screen.getByTestId("kanban-count-done")).toHaveTextContent("12");
     });
 
-    clickCardAction("mover-a", "Переместить в Готово");
+    dragCardToColumn("mover-a", "done");
 
     await waitFor(() => {
       const move = operations.calls
@@ -1243,7 +1324,7 @@ describe("KanbanView", () => {
       });
     });
 
-    clickCardAction("mover-b", "Переместить в Готово");
+    dragCardToColumn("mover-b", "done");
 
     await waitFor(() => {
       const move = operations.calls
@@ -1539,7 +1620,7 @@ describe("KanbanView", () => {
     await screen.findByTestId("kanban-card-visible-a");
     expect(screen.getByTestId("kanban-card-hidden")).toBeInTheDocument();
 
-    clickCardAction("visible-a", "Переместить в Готово");
+    dragCardToColumn("visible-a", "done");
 
     await waitFor(() => {
       expect(operations.calls.some((call) => call.operationId === "kanbaner.tasks.task.move")).toBe(
@@ -1608,7 +1689,7 @@ describe("KanbanView", () => {
     });
     fireEvent.click(screen.getByTestId("kanban-load-more-backlog"));
 
-    clickCardAction("m00", "Переместить в Готово");
+    dragCardToColumn("m00", "done");
 
     await waitFor(() => {
       expect(
@@ -1882,9 +1963,15 @@ describe("KanbanView", () => {
     render(<KanbanView invoke={operations.invoke} />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveTextContent("Подзадачи: —");
+      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveAttribute(
+        "title",
+        "Подзадачи: неизвестно",
+      );
     });
-    expect(screen.getByTestId("kanban-subtasks-parent")).not.toHaveTextContent("Подзадачи: 0");
+    expect(screen.getByTestId("kanban-subtasks-parent")).not.toHaveAttribute(
+      "title",
+      "Подзадачи: 0",
+    );
 
     failCounts = false;
 
@@ -1893,7 +1980,7 @@ describe("KanbanView", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveTextContent("Подзадачи: 1");
+      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveAttribute("title", "Подзадачи: 1");
     });
   });
 
@@ -1915,7 +2002,7 @@ describe("KanbanView", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveTextContent("Подзадачи: 1");
+      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveAttribute("title", "Подзадачи: 1");
     });
 
     const parentCard = screen.getByTestId("kanban-card-parent");
@@ -1932,7 +2019,7 @@ describe("KanbanView", () => {
       expect(screen.queryByTestId("kanban-details")).toBeNull();
     });
     await waitFor(() => {
-      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveTextContent("Подзадачи: 0");
+      expect(screen.getByTestId("kanban-subtasks-parent")).toHaveAttribute("title", "Подзадачи: 0");
     });
     expect(screen.getByTestId("kanban-card-parent")).toBe(parentCard);
     expect(board.tasks.some((task) => task.id === "child")).toBe(false);
@@ -2368,6 +2455,78 @@ describe("массовые действия с карточками", () => {
         columnId: columnIdFor("project-1", "backlog"),
       },
     ]);
+  });
+
+  it("скрытие чекбоксов очищает выбор, а поздний ответ bulk move не реанимирует его", async () => {
+    const board: FakeBoard = {
+      projects: [project],
+      tasks: [
+        makeTask("a", { status: "todo", position: 0 }),
+        makeTask("b", { status: "todo", position: 1 }),
+      ],
+    };
+    const move = deferred<UiOperationResult>();
+    const operations = renderBoard(board, {
+      [TASKS_COMMAND_IDS.taskMoveMany]: () => move.promise,
+    });
+
+    await screen.findByTestId("kanban-card-a");
+    select("a");
+    select("b");
+    expect(screen.getByTestId("kanban-bulk-count")).toHaveTextContent("Выбрано 2");
+
+    moveTo("in_progress");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-bulk-bar")).toHaveAttribute("aria-busy", "true");
+    });
+    // Команда уже отправлена и не должна отменяться скрытием чекбоксов.
+    expect(operations.counts.get(TASKS_COMMAND_IDS.taskMoveMany)).toBe(1);
+
+    act(() => {
+      setCardDisplay("project-1", { ...CARD_DISPLAY_DEFAULT, showCheckbox: false });
+    });
+
+    await waitFor(() => {
+      expect(bulkBar()).toBeNull();
+    });
+    expect(screen.queryByTestId("kanban-bulk-check-a")).toBeNull();
+    expect(screen.queryByTestId("kanban-bulk-check-b")).toBeNull();
+
+    act(() => {
+      setCardDisplay("project-1", CARD_DISPLAY_DEFAULT);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("kanban-bulk-check-a")).toBeVisible();
+    });
+    expect(screen.getByTestId("kanban-bulk-check-a")).not.toBeChecked();
+    expect(screen.getByTestId("kanban-bulk-check-b")).not.toBeChecked();
+    expect(bulkBar()).toBeNull();
+
+    // Поздний успешный ответ домена применяет уже отправленную мутацию, но
+    // не воскрешает старый bulk selection: его ref был очищен при выключении.
+    board.tasks = board.tasks.map((task) =>
+      task.id === "a"
+        ? ({ ...task, status: "in_progress", position: 0, version: 2 } as Task)
+        : ({ ...task, status: "in_progress", position: 1, version: 2 } as Task),
+    );
+
+    act(() => {
+      move.resolve(ok({ tasks: board.tasks } as unknown as JsonValue));
+    });
+
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("kanban-cards-in_progress")).getByTestId("kanban-card-a"),
+      ).toBeVisible();
+    });
+    expect(
+      within(screen.getByTestId("kanban-cards-in_progress")).getByTestId("kanban-card-b"),
+    ).toBeVisible();
+    expect(bulkBar()).toBeNull();
+    expect(screen.getByTestId("kanban-bulk-check-a")).not.toBeChecked();
+    expect(screen.getByTestId("kanban-bulk-check-b")).not.toBeChecked();
   });
 
   it("pending переноса блокирует повторную отправку", async () => {
@@ -3896,8 +4055,8 @@ describe("удаление карточки из меню", () => {
     });
 
     // Другая операция пишет свою ошибку, пока доска ещё не перечитана.
-    fireEvent.click(screen.getByTestId("kanban-menu-b"));
-    fireEvent.click(screen.getByTestId(`kanban-move-b-${columnIdFor("project-1", "in_progress")}`));
+    // Перенос b в другую колонку — реальный путь через drag-and-drop.
+    dragCardToColumn("b", "in_progress");
 
     await waitFor(() => {
       expect(screen.getByTestId("kanban-error")).toHaveTextContent("move failed");

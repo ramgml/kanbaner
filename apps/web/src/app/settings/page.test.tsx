@@ -17,10 +17,9 @@ describe("SettingsPage", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Настройки" })).toBeInTheDocument();
     expect(screen.getByText("Оформление")).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Размер шрифта" })).toHaveValue("100");
-    expect(screen.getByText("Карточки")).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Приоритет" })).toBeChecked();
-    expect(screen.getByRole("switch", { name: "Срок" })).toBeChecked();
-    expect(screen.getByRole("switch", { name: "Подзадачи" })).toBeChecked();
+    // Поля карточки настраиваются в проекте, а не в глобальном /settings.
+    expect(screen.queryByText("Карточки")).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Приоритет" })).toBeNull();
     expect(screen.getByRole("link", { name: "Открыть обзор" })).toHaveAttribute("href", "/");
     expect(screen.getByRole("link", { name: "Открыть plugin manager" })).toHaveAttribute(
       "href",

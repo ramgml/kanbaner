@@ -501,26 +501,79 @@ async function waitForCardSettled(page: Page, taskId: string): Promise<void> {
   await expect(card(page, taskId)).not.toHaveAttribute("aria-busy", "true");
 }
 
-async function moveWithMenu(
+/**
+ * Закрывает модалку задачи, подтверждая отказ от черновика перемещения.
+ * Ошибка команды уже показана на доске и не должна блокировать закрытие.
+ */
+async function closeCardModalWithDiscard(page: Page): Promise<void> {
+  const modal = page.getByTestId("kanban-details");
+
+  if ((await modal.count()) === 0) {
+    return;
+  }
+
+  await page.getByTestId("kanban-details-close").click();
+
+  const discard = page.getByTestId("kanban-draft-discard");
+
+  // Confirm рендерится асинхронно после клика; ждём либо его появление, либо
+  // закрытие модалки без подтверждения, вместо синхронной проверки isVisible.
+  await Promise.race([
+    discard.waitFor({ state: "visible", timeout: 5_000 }).catch(() => undefined),
+    modal.waitFor({ state: "detached", timeout: 5_000 }).catch(() => undefined),
+  ]);
+
+  if (await discard.isVisible().catch(() => false)) {
+    await discard.click();
+  }
+
+  await expect(modal).toHaveCount(0);
+}
+
+/**
+ * Перенос между колонками после сокращения меню до трёх пунктов идёт через
+ * модалку задачи: тот же публичный `task.move`, без drag. Карточка
+ * открывается и перемещение подтверждается с клавиатуры; значение select
+ * выставляется детерминированно, клавиатурный выбор пункта зависит от
+ * платформенного поведения native select.
+ */
+async function moveWithModalToColumn(
+  page: Page,
+  taskId: string,
+  columnTitle: string,
+): Promise<void> {
+  const opener = page.getByTestId(`kanban-open-${taskId}`);
+
+  await opener.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("kanban-details")).toBeVisible();
+
+  const targetColumnId = await columnIdByTitle(page, columnTitle);
+  const field = page.getByTestId("kanban-modal-move-field");
+
+  await field.selectOption(targetColumnId);
+  await expect(field).toHaveValue(targetColumnId);
+
+  const moveButton = page.getByTestId("kanban-modal-move");
+
+  await moveButton.focus();
+  await page.keyboard.press("Enter");
+  await waitForCardSettled(page, taskId);
+  await closeCardModalWithDiscard(page);
+}
+
+async function moveWithModal(
   page: Page,
   taskId: string,
   target: keyof typeof STATUS_LABELS,
 ): Promise<void> {
-  const menu = await openCardActions(page, taskId);
-  const button = menu.getByRole("menuitem", {
-    name: `Переместить в ${STATUS_LABELS[target]}`,
-  });
-
-  await expect(button).toBeVisible();
-  await button.focus();
-  await page.keyboard.press("Enter");
-  await waitForCardSettled(page, taskId);
+  await moveWithModalToColumn(page, taskId, STATUS_LABELS[target]);
 }
 
 async function reorderWithMenu(
   page: Page,
   taskId: string,
-  label: "Выше" | "Ниже" | "В начало" | "В конец",
+  label: "В начало" | "В конец",
 ): Promise<void> {
   const menu = await openCardActions(page, taskId);
   const button = menu.getByRole("menuitem", { name: label, exact: true });
@@ -1844,11 +1897,30 @@ test.describe("канбан в production shell", () => {
       const todoCard = card(page, todoId);
 
       await expect(todoCard).toContainText(todoTitle);
-      await expect(todoCard).toContainText("Высокий");
-      await expect(todoCard).toContainText("10.01.2030");
+      // Полные значения полей живут в hint/accessible name: видимого текста
+      // приоритета, даты и числа подзадач на компактной карточке нет.
+      const priority = page.getByTestId(`kanban-priority-${todoId}`);
+      const due = page.getByTestId(`kanban-due-${todoId}`);
+      const subtasks = page.getByTestId(`kanban-subtasks-${todoId}`);
+
+      await expect(priority).toHaveAttribute("aria-label", "Приоритет: Высокий");
+      await expect(priority).toHaveAttribute("title", "Приоритет: Высокий");
+      await expect(priority).toHaveText("");
+      await expect(due).toHaveAttribute("aria-label", "Срок 10.01.2030");
+      await expect(due).toHaveAttribute("title", "Срок: 10.01.2030");
+      await expect(due).toHaveText("");
+      await expect(subtasks).toHaveAttribute("aria-label", "Подзадачи: 1");
+      await expect(subtasks).toHaveAttribute("title", "Подзадачи: 1");
+      await expect(subtasks).toHaveText("");
+      await expect(todoCard).not.toContainText("Высокий");
+      await expect(todoCard).not.toContainText("10.01.2030");
+      await expect(todoCard).not.toContainText("Подзадачи");
       await expect(todoCard).toContainText("release");
-      await expect(page.getByTestId(`kanban-subtasks-${todoId}`)).toHaveText("Подзадачи: 1");
-      await expect(page.getByTestId(`kanban-subtasks-${progressId}`)).toHaveText("Подзадачи: 0");
+
+      const progressSubtasks = page.getByTestId(`kanban-subtasks-${progressId}`);
+
+      await expect(progressSubtasks).toHaveAttribute("aria-label", "Подзадачи: 0");
+      await expect(progressSubtasks).toHaveText("");
 
       // Колонки и задачи переживают полную перезагрузку страницы.
       await page.reload();
@@ -2052,14 +2124,15 @@ test.describe("канбан в production shell", () => {
       await page.getByTestId("kanban-board-title").hover();
       await expect(tooltip).toHaveCount(0);
 
+      // Порядок фокуса карточки: меню → заголовок → чекбокс в footer.
       await openButton.focus();
-      await page.keyboard.press("Shift+Tab");
-      await expect(page.getByTestId(`kanban-bulk-check-${taskId}`)).toBeFocused();
       await page.keyboard.press("Shift+Tab");
       await expect(page.getByTestId(`kanban-menu-${taskId}`)).toBeFocused();
       await page.keyboard.press("Tab");
-      await expect(page.getByTestId(`kanban-bulk-check-${taskId}`)).toBeFocused();
+      await expect(openButton).toBeFocused();
       await page.keyboard.press("Tab");
+      await expect(page.getByTestId(`kanban-bulk-check-${taskId}`)).toBeFocused();
+      await page.keyboard.press("Shift+Tab");
       await expect(openButton).toBeFocused();
       await expect(tooltip).toBeVisible();
       await page.keyboard.press("Escape");
@@ -2190,6 +2263,70 @@ test.describe("канбан в production shell", () => {
       expect(new Set(stripes).size).toBe(3);
       expect(new Set(badges).size).toBe(3);
       await expectNoHorizontalOverflow(page);
+    });
+
+    test("сохраняет акцент приоритета после выбора карточки и обновления тегов", async ({
+      page,
+    }) => {
+      const projectTitle = uniqueTitle("Проект приоритета и тегов");
+      const taskTitle = uniqueTitle("Высокий приоритет и теги");
+      const tagText = uniqueTitle("метка");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, {
+        projectTitle,
+        title: taskTitle,
+        priority: "high",
+      });
+
+      await openKanban(page, projectTitle);
+
+      const taskCard = card(page, taskId);
+      const badge = page.getByTestId(`kanban-priority-${taskId}`);
+
+      await expect(taskCard).toHaveAttribute("data-priority", "high");
+      await expect(badge).toHaveAttribute("data-priority", "high");
+      await expect
+        .poll(() => computedCss(page, `kanban-card-${taskId}`, "border-left-width"))
+        .toBe("3px");
+
+      const beforeLeft = await computedCss(page, `kanban-card-${taskId}`, "border-left-color");
+      const beforeRight = await computedCss(page, `kanban-card-${taskId}`, "border-right-color");
+
+      // Полоса — акцент приоритета, а не обычная серая граница.
+      expect(beforeLeft).not.toBe(beforeRight);
+
+      // Открытие карточки переводит selected false→true: левая полоса
+      // приоритета не должна сбрасываться shorthand-границей.
+      await openCardModal(page, taskId, taskTitle);
+      await expect
+        .poll(() => computedCss(page, `kanban-card-${taskId}`, "border-left-color"))
+        .toBe(beforeLeft);
+
+      // Меняем только теги существующим inline quick-save путём.
+      await editTaskInModal(page, { tags: tagText });
+      await closeCardModal(page);
+
+      // Сразу без reload: приоритет и акцент не потеряны, тег сохранён.
+      await expect(taskCard).toHaveAttribute("data-priority", "high");
+      await expect(badge).toHaveAttribute("data-priority", "high");
+      await expect
+        .poll(() => computedCss(page, `kanban-card-${taskId}`, "border-left-color"))
+        .toBe(beforeLeft);
+      await expect(taskCard).toContainText(tagText);
+
+      // И после reload приоритет, цвет и тег остаются прежними.
+      await page.reload();
+      await expect(page.getByTestId("kanban-view")).toBeVisible();
+      await expect(page.getByTestId("kanban-board-title")).toHaveText(projectTitle);
+
+      await expect(taskCard).toHaveAttribute("data-priority", "high");
+      await expect(badge).toHaveAttribute("data-priority", "high");
+      await expect
+        .poll(() => computedCss(page, `kanban-card-${taskId}`, "border-left-color"))
+        .toBe(beforeLeft);
+      await expect(taskCard).toContainText(tagText);
     });
 
     test("сохраняет читаемый фон палитры в light и dark темах", async ({ page }) => {
@@ -2577,13 +2714,14 @@ test.describe("канбан в production shell", () => {
 
     test("поддерживает несколько Done-колонок и проставляет completedAt", async ({ page }) => {
       const projectTitle = uniqueTitle("Проект двух Done");
+      const taskTitle = uniqueTitle("Задача в Done 2");
 
       await openTaskList(page);
       await createProject(page, projectTitle);
 
       const taskId = await createTask(page, {
         projectTitle,
-        title: uniqueTitle("Задача в Done 2"),
+        title: taskTitle,
         status: "todo",
       });
 
@@ -2591,10 +2729,7 @@ test.describe("канбан в production shell", () => {
 
       const doneId = await addColumn(page, "Done 2", "done");
 
-      const menu = await openCardActions(page, taskId);
-
-      await menu.getByRole("menuitem", { name: "Переместить в Done 2", exact: true }).click();
-      await waitForCardSettled(page, taskId);
+      await moveWithModalToColumn(page, taskId, "Done 2");
       await expect(
         page.locator(`[data-kanban-column-id="${doneId}"]`).getByTestId(`kanban-card-${taskId}`),
       ).toBeVisible();
@@ -2606,6 +2741,35 @@ test.describe("канбан в production shell", () => {
       await expect(details).toBeVisible();
       await expect(page.getByTestId("kanban-modal-completed")).toBeVisible();
       await expect(page.getByTestId("kanban-modal-status")).toHaveText("Done 2");
+
+      const completedBeforeReload =
+        (await page.getByTestId("kanban-modal-completed").textContent()) ?? "";
+
+      expect(completedBeforeReload).toMatch(/^Завершено: \d{2}\.\d{2}\.\d{4}$/u);
+
+      await closeCardModalWithDiscard(page);
+
+      await page.reload();
+      await expect(page.getByTestId("kanban-view")).toBeVisible();
+      await filterByProject(page, projectTitle);
+
+      // Задача остаётся в дополнительной Done-колонке после reload.
+      await expect(
+        page.locator(`[data-kanban-column-id="${doneId}"]`).getByTestId(`kanban-card-${taskId}`),
+      ).toBeVisible();
+
+      // Query может восстановить открытую задачу сам; иначе открываем её тем
+      // же публичным путём, что и до reload.
+      if ((await page.getByTestId("kanban-details").count()) === 0) {
+        await openCardModal(page, taskId, taskTitle);
+      } else {
+        await expect(page.getByTestId("kanban-modal-title")).toHaveText(taskTitle);
+      }
+
+      await expect(page.getByTestId("kanban-details")).toBeVisible();
+      await expect(page.getByTestId("kanban-modal-status")).toHaveText("Done 2");
+      await expect(page.getByTestId("kanban-modal-completed")).toBeVisible();
+      await expect(page.getByTestId("kanban-modal-completed")).toHaveText(completedBeforeReload);
     });
 
     test("legacy Backlog материализуется публичным legacy status и виден на доске", async ({
@@ -2725,24 +2889,24 @@ test.describe("канбан в production shell", () => {
       await reorderWithMenu(page, firstId, "В конец");
       await expect.poll(async () => cardTitles(page, "todo")).toEqual([secondId, thirdId, firstId]);
 
-      // «Выше» возвращает её на одну позицию.
-      await reorderWithMenu(page, firstId, "Выше");
-      await expect.poll(async () => cardTitles(page, "todo")).toEqual([secondId, firstId, thirdId]);
+      // «В начало» возвращает её в начало колонки.
+      await reorderWithMenu(page, firstId, "В начало");
+      await expect.poll(async () => cardTitles(page, "todo")).toEqual([firstId, secondId, thirdId]);
 
       await page.reload();
       await expect(page.getByTestId("kanban-view")).toBeVisible();
       await filterByProject(page, projectTitle);
-      await expect.poll(async () => cardTitles(page, "todo")).toEqual([secondId, firstId, thirdId]);
+      await expect.poll(async () => cardTitles(page, "todo")).toEqual([firstId, secondId, thirdId]);
 
-      // Меню «Переместить в…» с клавиатуры меняет статус.
-      await moveWithMenu(page, thirdId, "done");
+      // Модалка задачи с клавиатуры меняет статус через `task.move`.
+      await moveWithModal(page, thirdId, "done");
       await expectCardInColumn(page, thirdId, "done");
 
       await page.reload();
       await expect(page.getByTestId("kanban-view")).toBeVisible();
       await filterByProject(page, projectTitle);
       await expectCardInColumn(page, thirdId, "done");
-      await expect.poll(async () => cardTitles(page, "todo")).toEqual([secondId, firstId]);
+      await expect.poll(async () => cardTitles(page, "todo")).toEqual([firstId, secondId]);
     });
 
     test("при VERSION_CONFLICT откатывает карточку и не перезаписывает чужую правку", async ({
@@ -2768,10 +2932,13 @@ test.describe("канбан в production shell", () => {
       await expect(stalePage.getByTestId("kanban-view")).toBeVisible();
       await expect(stalePage.getByTestId(`kanban-card-${taskId}`)).toBeVisible();
 
-      await moveWithMenu(page, taskId, "done");
+      // Конфликт версий проверяется drag-путём: он публикует board-level
+      // `kanban-error` и `kanban-conflict-<id>`, тогда как модалка показывает
+      // ошибку только внутри себя.
+      await dragCard(page, taskId, "done");
       await expectCardInColumn(page, taskId, "done");
 
-      await moveWithMenu(stalePage, taskId, "in_progress");
+      await dragCard(stalePage, taskId, "in_progress");
       await expect(stalePage.getByTestId("kanban-error")).toContainText(
         "Задача уже изменена в другом месте",
       );
@@ -3022,7 +3189,9 @@ test.describe("канбан в production shell", () => {
         .toEqual([hiddenId, secondId, visibleId]);
     });
 
-    test("«Выше» и «Ниже» в filtered-колонке работают по видимому порядку", async ({ page }) => {
+    test("«В начало» и «В конец» в filtered-колонке работают по полному scope", async ({
+      page,
+    }) => {
       const projectTitle = uniqueTitle("Проект видимого порядка");
 
       await openTaskList(page);
@@ -3071,9 +3240,9 @@ test.describe("канбан в production shell", () => {
       await expect(page).toHaveURL(/[?&]tag=release/u);
       await expect.poll(async () => cardTitles(page, "todo")).toEqual([visibleAId, visibleCId]);
 
-      // «Ниже» для A должно опустить её под C в видимом списке, а не
-      // остановиться перед скрытой M: полный порядок заканчивается на A.
-      await reorderWithMenu(page, visibleAId, "Ниже");
+      // «В конец» для A опускает её под C в видимом списке, а не
+      // останавливается перед скрытой M: полный порядок заканчивается на A.
+      await reorderWithMenu(page, visibleAId, "В конец");
       await expect.poll(async () => cardTitles(page, "todo")).toEqual([visibleCId, visibleAId]);
 
       await page.reload();
@@ -3086,17 +3255,17 @@ test.describe("канбан в production shell", () => {
         .poll(async () => cardTitles(page, "todo"))
         .toEqual([beforeId, middleId, visibleCId, afterId, visibleAId]);
 
-      // «Выше» для A из [C, A] поднимает её над C, сохраняя скрытые соседи
-      // по обе стороны от видимой пары.
+      // «В начало» для A из [C, A] поднимает её на нулевую позицию полного
+      // scope, сохраняя скрытых соседей после неё.
       await tagInput.fill("release");
       await expect.poll(async () => cardTitles(page, "todo")).toEqual([visibleCId, visibleAId]);
-      await reorderWithMenu(page, visibleAId, "Выше");
+      await reorderWithMenu(page, visibleAId, "В начало");
       await expect.poll(async () => cardTitles(page, "todo")).toEqual([visibleAId, visibleCId]);
 
       await tagInput.fill("");
       await expect
         .poll(async () => cardTitles(page, "todo"))
-        .toEqual([beforeId, middleId, visibleAId, visibleCId, afterId]);
+        .toEqual([visibleAId, beforeId, middleId, visibleCId, afterId]);
     });
 
     test("после перемещения догружает target колонку на 10 и 12 задач", async ({ page }) => {
@@ -3138,13 +3307,13 @@ test.describe("канбан в production shell", () => {
       await expect(page.getByTestId("kanban-count-in_progress")).toHaveText(String(progressTotal));
       await expect(page.getByTestId("kanban-count-done")).toHaveText(String(doneTotal));
 
-      await moveWithMenu(page, progressMoverId, "in_progress");
+      await moveWithModal(page, progressMoverId, "in_progress");
       await expectCardInColumn(page, progressMoverId, "in_progress");
       await expect(page.getByTestId("kanban-count-in_progress")).toHaveText(
         String(progressTotal + 1),
       );
 
-      await moveWithMenu(page, doneMoverId, "done");
+      await moveWithModal(page, doneMoverId, "done");
       await expectCardInColumn(page, doneMoverId, "done");
       await expect(page.getByTestId("kanban-count-done")).toHaveText(String(doneTotal + 1));
 
@@ -3285,7 +3454,15 @@ test.describe("канбан в production shell", () => {
       await expect(page.getByTestId(`kanban-card-${childId}`)).toContainText("release");
       await expect(page).toHaveURL(/[?&]project=/u);
       await expect(page).toHaveURL(/[?&]tag=Release/u);
-      await expect(page.getByTestId(`kanban-subtasks-${parentId}`)).toHaveText("Подзадачи: 1");
+      await expect(page.getByTestId(`kanban-subtasks-${parentId}`)).toHaveAttribute(
+        "aria-label",
+        "Подзадачи: 1",
+      );
+      await expect(page.getByTestId(`kanban-subtasks-${parentId}`)).toHaveAttribute(
+        "title",
+        "Подзадачи: 1",
+      );
+      await expect(page.getByTestId(`kanban-subtasks-${parentId}`)).toHaveText("");
 
       await page.reload();
       await expect(page.getByTestId("kanban-view")).toBeVisible();
@@ -3993,6 +4170,242 @@ test.describe("канбан в production shell", () => {
       await expectRenderedDescription();
     });
 
+    test("первый клик по приоритету после inline-title сохраняет оба поля без конфликта", async ({
+      page,
+    }) => {
+      const projectTitle = uniqueTitle("Проект приоритета после inline");
+      const taskTitle = uniqueTitle("Задача приоритета после inline");
+      const updatedTitle = uniqueTitle("Заголовок и приоритет одним кликом");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+
+      await openKanban(page, projectTitle);
+
+      const requestBodies = captureTaskUpdateBodies(page);
+      const modal = await openCardModal(page, taskId, taskTitle);
+      const priority = page.getByTestId("kanban-modal-priority");
+
+      await expect(modal).toHaveAttribute("data-variant", "desktop");
+      await expect(priority).toHaveValue("medium");
+
+      // Изменяем заголовок inline, но не сохраняем его заранее.
+      await page.getByTestId("kanban-modal-title").click();
+
+      const titleInput = page.getByTestId("kanban-title-input");
+
+      await expect(titleInput).toBeFocused();
+      await titleInput.fill(updatedTitle);
+
+      // Реальный mouse-жест по select: autosave не должен отключать контрол
+      // до выбора, иначе native-список закрывается и нужен повторный клик.
+      const box = await priority.boundingBox();
+
+      expect(box).not.toBeNull();
+
+      if (box === null) {
+        return;
+      }
+
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.up();
+
+      // Исходный код сразу отправлял отдельный title-update (busy → disabled).
+      await page.waitForTimeout(500);
+      expect(requestBodies).toHaveLength(0);
+      await expect(priority).toBeEnabled();
+      await expect(priority).toBeFocused();
+
+      // Выбираем high клавиатурой native-списка, а не `selectOption`:
+      // из medium ArrowDown ведёт к high, Enter фиксирует выбор.
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+      await expect(priority).toHaveValue("high");
+
+      await expect.poll(() => requestBodies.length).toBe(1);
+
+      const body = requestBodies[0] ?? "";
+
+      expect(body).toContain("kanbaner.tasks.task.update");
+      expect(body).toContain(updatedTitle);
+      expect(body).toContain('"priority":"high"');
+      expect(body).toContain('"expectedVersion":1');
+
+      await expect(priority).toHaveValue("high");
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(updatedTitle);
+      await expect(page.getByTestId("kanban-modal")).toHaveAttribute("data-task-version", "2");
+      await expect(page.getByTestId("task-details-error")).toHaveCount(0);
+      await expect(page.getByTestId("kanban-inline-stale")).toHaveCount(0);
+
+      // Оба изменения сохранились на сервере.
+      await page.reload();
+      await expect(page.getByTestId("kanban-view")).toBeVisible();
+      await filterByProject(page, projectTitle);
+      await expect(page.getByTestId("kanban-details")).toBeVisible();
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(updatedTitle);
+      await expect(page.getByTestId("kanban-modal-priority")).toHaveValue("high");
+    });
+
+    test("Escape с приоритета без выбора и Tab сохраняют inline-title один раз", async ({
+      page,
+    }) => {
+      const projectTitle = uniqueTitle("Проект Escape приоритета");
+      const taskTitle = uniqueTitle("Задача Escape приоритета");
+      const updatedTitle = uniqueTitle("Заголовок после Escape");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+
+      await openKanban(page, projectTitle);
+
+      const requestBodies = captureTaskUpdateBodies(page);
+
+      await openCardModal(page, taskId, taskTitle);
+      await page.getByTestId("kanban-modal-title").click();
+
+      const titleInput = page.getByTestId("kanban-title-input");
+
+      await expect(titleInput).toBeFocused();
+      await titleInput.fill(updatedTitle);
+
+      const priority = page.getByTestId("kanban-modal-priority");
+
+      await priority.click();
+      await expect(priority).toBeFocused();
+
+      // Escape закрывает native-список без `change`. Отложенный autosave
+      // должен сработать только после реального ухода фокуса.
+      await page.keyboard.press("Escape");
+      await expect(priority).toHaveValue("medium");
+      await page.waitForTimeout(500);
+      expect(requestBodies).toHaveLength(0);
+
+      await page.keyboard.press("Tab");
+
+      await expect.poll(() => requestBodies.length).toBe(1);
+
+      const body = requestBodies[0] ?? "";
+
+      expect(body).toContain(updatedTitle);
+      expect(body).not.toContain('"priority"');
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(updatedTitle);
+      await expect(page.getByTestId("kanban-modal-priority")).toHaveValue("medium");
+
+      // Повторный blur не отправляет вторую команду.
+      await page.waitForTimeout(500);
+      expect(requestBodies).toHaveLength(1);
+    });
+
+    test("Shift+Tab с приоритета без выбора сохраняет inline-title один раз", async ({ page }) => {
+      const projectTitle = uniqueTitle("Проект Shift+Tab приоритета");
+      const taskTitle = uniqueTitle("Задача Shift+Tab приоритета");
+      const updatedTitle = uniqueTitle("Заголовок после Shift+Tab");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+
+      await openKanban(page, projectTitle);
+
+      const requestBodies = captureTaskUpdateBodies(page);
+
+      await openCardModal(page, taskId, taskTitle);
+      await page.getByTestId("kanban-modal-title").click();
+
+      const titleInput = page.getByTestId("kanban-title-input");
+
+      await expect(titleInput).toBeFocused();
+      await titleInput.fill(updatedTitle);
+
+      const priority = page.getByTestId("kanban-modal-priority");
+
+      // Фокусируем программно, чтобы не открывать native-popup: Shift+Tab
+      // проверяет именно уход фокуса с контрола без изменения значения.
+      await priority.focus();
+      await expect(priority).toBeFocused();
+
+      await page.keyboard.press("Shift+Tab");
+
+      await expect.poll(() => requestBodies.length).toBe(1);
+
+      const body = requestBodies[0] ?? "";
+
+      expect(body).toContain(updatedTitle);
+      expect(body).not.toContain('"priority"');
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(updatedTitle);
+      await expect(page.getByTestId("kanban-modal-priority")).toHaveValue("medium");
+
+      await page.waitForTimeout(500);
+      expect(requestBodies).toHaveLength(1);
+    });
+
+    test("A→B с приоритета после Escape сохраняет title и открывает родителя", async ({ page }) => {
+      const projectTitle = uniqueTitle("Проект A→B приоритета");
+      const parentTitle = uniqueTitle("Родитель A→B");
+      const subtaskTitle = uniqueTitle("Подзадача A→B");
+      const updatedTitle = uniqueTitle("Подзадача после Escape");
+
+      await openTaskList(page);
+      await createProject(page, projectTitle);
+      await createTask(page, { projectTitle, title: parentTitle, status: "todo" });
+      await createTask(page, {
+        projectTitle,
+        parentTitle,
+        title: subtaskTitle,
+        status: "todo",
+      });
+
+      await openKanban(page, projectTitle);
+
+      const parentId = await cardIdByTitle(page, parentTitle);
+
+      await openCardModal(page, parentId, parentTitle);
+
+      const subtaskItem = page
+        .getByTestId("kanban-modal-subtasks")
+        .locator('[data-testid^="kanban-subtask-"]')
+        .filter({ hasText: subtaskTitle });
+
+      await expect(subtaskItem).toHaveCount(1);
+      await subtaskItem.click();
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(subtaskTitle);
+      await expect(page.getByTestId("kanban-modal-parent")).toContainText(parentTitle);
+
+      const requestBodies = captureTaskUpdateBodies(page);
+
+      await page.getByTestId("kanban-modal-title").click();
+
+      const titleInput = page.getByTestId("kanban-title-input");
+
+      await titleInput.fill(updatedTitle);
+
+      const priority = page.getByTestId("kanban-modal-priority");
+
+      await priority.click();
+      await expect(priority).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(priority).toHaveValue("medium");
+      await expect(page.getByTestId("kanban-draft-confirm")).toHaveCount(0);
+
+      // Переход к родителю не должен терять черновик: сначала успешный
+      // autosave, затем смена выбранной карточки.
+      await page.getByTestId("kanban-modal-parent").click();
+
+      await expect.poll(() => requestBodies.length).toBe(1);
+
+      const body = requestBodies[0] ?? "";
+
+      expect(body).toContain(updatedTitle);
+      expect(body).not.toContain('"priority"');
+
+      await expect(page.getByTestId("kanban-modal-title")).toHaveText(parentTitle);
+      // Родитель перечитывает подзадачи уже после сохранения.
+      await expect(page.getByTestId("kanban-modal-subtasks")).toContainText(updatedTitle);
+    });
+
     test("создаёт подзадачу в модале, открывает её и меняет статус", async ({ page }) => {
       const projectTitle = uniqueTitle("Проект подзадач модала");
       const parentTitle = uniqueTitle("Родитель модала");
@@ -4041,7 +4454,15 @@ test.describe("канбан в production shell", () => {
       await expect(page.getByTestId("kanban-view")).toBeVisible();
       await filterByProject(page, projectTitle);
       await expectCardInColumn(page, subtaskId, "done");
-      await expect(page.getByTestId(`kanban-subtasks-${parentId}`)).toHaveText("Подзадачи: 1");
+      await expect(page.getByTestId(`kanban-subtasks-${parentId}`)).toHaveAttribute(
+        "aria-label",
+        "Подзадачи: 1",
+      );
+      await expect(page.getByTestId(`kanban-subtasks-${parentId}`)).toHaveAttribute(
+        "title",
+        "Подзадачи: 1",
+      );
+      await expect(page.getByTestId(`kanban-subtasks-${parentId}`)).toHaveText("");
     });
 
     test("Escape отменяет inline-поле, а закрытие автосохраняет его черновик", async ({ page }) => {
@@ -4512,7 +4933,7 @@ test.describe("канбан в production shell", () => {
       });
 
       // move
-      await moveWithMenu(page, taskId, "in_progress");
+      await moveWithModal(page, taskId, "in_progress");
       await expectBoardSummary(page, {
         total: 1,
         counts: { backlog: 0, todo: 0, in_progress: 1, done: 0 },
@@ -4704,6 +5125,13 @@ test.describe("канбан в production shell", () => {
       // Drag handle в модалке: Done перед In Progress.
       const handle = page.getByTestId(`project-settings-column-drag-${doneId}`);
       const target = page.getByTestId(`project-settings-column-${progressId}`);
+
+      // Секция отображения карточек добавила высоту: перед pointer-drag
+      // прокручиваем список колонок, иначе координаты уйдут за пределы
+      // scroll-контейнера модалки.
+      await target.scrollIntoViewIfNeeded();
+      await handle.scrollIntoViewIfNeeded();
+
       const sourceBox = await handle.boundingBox();
       const targetBox = await target.boundingBox();
 
@@ -4996,7 +5424,7 @@ test.describe("канбан в production shell", () => {
       await closeCardModal(page);
     });
 
-    test("заголовок карточки обтекает меню и чекбокс справа сверху", async ({ page }) => {
+    test("заголовок карточки обтекает меню, а чекбокс стоит в footer", async ({ page }) => {
       const projectTitle = uniqueTitle("Проект обтекания карточки");
       const taskTitle = uniqueTitle(
         "Очень длинный заголовок карточки который должен переноситься вокруг элементов управления и занимать освободившееся место",
@@ -5062,18 +5490,47 @@ test.describe("канбан в production shell", () => {
       expect(menuBox.y).toBeCloseTo(cardBox.y + 11, 0);
       expect(menuBox.x + menuBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 13);
 
-      // Чекбокс стоит под меню и выровнен с ним по правому краю.
-      expect(targetBox.y).toBeGreaterThanOrEqual(menuBox.y + menuBox.height - 1);
-      expect(
-        Math.abs(targetBox.x + targetBox.width - (menuBox.x + menuBox.width)),
-      ).toBeLessThanOrEqual(1);
+      // Metadata и галочка живут в одном footer: общий vertical center,
+      // metadata слева, target справа, без наезда на заголовок.
+      const footerBox = await page.getByTestId(`kanban-card-footer-${taskId}`).boundingBox();
+      const metadataBox = await page.getByTestId(`kanban-card-metadata-${taskId}`).boundingBox();
 
-      // Первая строка заканчивается перед float-колонкой, а строки НИЖЕ
-      // controls действительно занимают освободившуюся ширину: это доказывает
+      expect(footerBox).not.toBeNull();
+      expect(metadataBox).not.toBeNull();
+
+      if (footerBox === null || metadataBox === null) {
+        return;
+      }
+
+      // Metadata вложены в footer, а не отдельной строкой над ним.
+      await expect(
+        page
+          .getByTestId(`kanban-card-footer-${taskId}`)
+          .locator(`[data-testid="kanban-card-metadata-${taskId}"]`),
+      ).toHaveCount(1);
+      expect(targetBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 1);
+      expect(footerBox.height).toBe(40);
+      expect(
+        Math.abs(metadataBox.y + metadataBox.height / 2 - (targetBox.y + targetBox.height / 2)),
+      ).toBeLessThanOrEqual(1);
+      expect(metadataBox.y).toBeGreaterThanOrEqual(footerBox.y - 1);
+      expect(metadataBox.y + metadataBox.height).toBeLessThanOrEqual(
+        footerBox.y + footerBox.height + 1,
+      );
+      expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(targetBox.x + 1);
+      expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(cardBox.x + cardBox.width);
+      expect(targetBox.x + targetBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 13);
+      expect(targetBox.y + targetBox.height).toBeLessThanOrEqual(
+        footerBox.y + footerBox.height + 1,
+      );
+      expect(targetBox.y + targetBox.height).toBeLessThanOrEqual(cardBox.y + cardBox.height - 8);
+
+      // Первая строка заканчивается перед float-меню, а строки НИЖЕ меню
+      // действительно занимают освободившуюся ширину: это доказывает
       // обтекание, а не просто наличие длинного заголовка.
       expect(firstLine.right).toBeLessThanOrEqual(menuBox.x + 1);
 
-      const belowControls = lines.filter((line) => line.y >= targetBox.y + targetBox.height - 1);
+      const belowControls = lines.filter((line) => line.y >= menuBox.y + menuBox.height - 1);
 
       expect(belowControls.length).toBeGreaterThan(0);
 
@@ -5224,8 +5681,9 @@ test.describe("канбан в production shell", () => {
         .poll(async () => todoScroll.evaluate((element) => element.scrollTop))
         .toBeGreaterThan(0);
 
-      // Низкий viewport: меню раскрывается вверх и остаётся в границах.
-      await page.setViewportSize({ width: 1440, height: 480 });
+      // Низкий viewport: компактное меню из трёх пунктов (~106 px) всё равно
+      // не помещается под нижней карточкой и раскрывается вверх.
+      await page.setViewportSize({ width: 1440, height: 320 });
       await expect(page.getByTestId("kanban-columns")).toBeVisible();
       await page.getByTestId("kanban-column-scroll-todo").evaluate((element) => {
         element.scrollTop = element.scrollHeight;
@@ -5240,15 +5698,25 @@ test.describe("канбан в production shell", () => {
       const flipped = page.getByTestId(`kanban-card-menu-${lastId ?? ""}`);
 
       await expect(flipped).toBeVisible();
-      await expect(flipped).toHaveAttribute("data-placement", "top");
 
       const flippedBox = await flipped.boundingBox();
+      const flippedTriggerBox = await page.getByTestId(`kanban-menu-${lastId ?? ""}`).boundingBox();
 
       expect(flippedBox).not.toBeNull();
+      expect(flippedTriggerBox).not.toBeNull();
 
-      if (flippedBox !== null) {
+      if (flippedBox !== null && flippedTriggerBox !== null) {
+        // Placement выводится из фактического свободного места: под нижней
+        // карточкой его меньше высоты меню, поэтому оно обязано раскрыться
+        // вверх, а не просто получить ожидаемый атрибут.
+        const spaceBelow = 320 - (flippedTriggerBox.y + flippedTriggerBox.height) - 8;
+        const spaceAbove = flippedTriggerBox.y - 8;
+
+        expect(spaceBelow).toBeLessThan(flippedBox.height + 6);
+        expect(spaceAbove).toBeGreaterThan(spaceBelow);
+        await expect(flipped).toHaveAttribute("data-placement", "top");
         expect(flippedBox.y).toBeGreaterThanOrEqual(0);
-        expect(flippedBox.y + flippedBox.height).toBeLessThanOrEqual(480);
+        expect(flippedBox.y + flippedBox.height).toBeLessThanOrEqual(320);
         expect(flippedBox.x).toBeGreaterThanOrEqual(0);
         expect(flippedBox.x + flippedBox.width).toBeLessThanOrEqual(1440);
       }
@@ -5264,8 +5732,14 @@ test.describe("канбан в production shell", () => {
       await openTaskList(page);
       await createProject(page, projectTitle);
       const taskId = await createTask(page, { projectTitle, title: taskTitle, status: "todo" });
+      const secondId = await createTask(page, {
+        projectTitle,
+        title: uniqueTitle("Вторая карточка клавиатурного меню"),
+        status: "todo",
+      });
 
       await openKanban(page, projectTitle);
+      await expect.poll(async () => cardTitles(page, "todo")).toEqual([taskId, secondId]);
 
       const trigger = page.getByTestId(`kanban-menu-${taskId}`);
 
@@ -5274,14 +5748,15 @@ test.describe("канбан в production shell", () => {
       await expect(trigger).toHaveAttribute("aria-expanded", "true");
 
       const menu = page.getByTestId(`kanban-card-menu-${taskId}`);
-      const firstAction = menu.getByRole("menuitem").first();
+      // У первой карточки «В начало» disabled, поэтому первое доступное
+      // действие — «В конец»: фокус сразу на нём и Enter переставляет карточку.
+      const firstAction = menu.getByRole("menuitem", { name: "В конец", exact: true });
 
       await expect(firstAction).toBeFocused();
-      await expect(firstAction).toHaveText("Переместить в In Progress");
 
       await page.keyboard.press("Enter");
 
-      await expectCardInColumn(page, taskId, "in_progress");
+      await expect.poll(async () => cardTitles(page, "todo")).toEqual([secondId, taskId]);
       await expect(page.getByTestId(`kanban-card-menu-${taskId}`)).toHaveCount(0);
     });
 
@@ -5625,7 +6100,7 @@ test.describe("канбан в production shell", () => {
       await expectBulkCount(stalePage, 1);
 
       // Первая вкладка меняет версию задачи.
-      await moveWithMenu(page, taskId, "in_progress");
+      await moveWithModal(page, taskId, "in_progress");
       await expectCardInColumn(page, taskId, "in_progress");
 
       // Вторая вкладка отправляет устаревший snapshot сразу при выборе target.
@@ -6290,19 +6765,43 @@ test.describe("канбан в production shell", () => {
 
       const titleBox = await page.getByTestId(`kanban-open-${taskId}`).boundingBox();
       const menuBox = await page.getByTestId(`kanban-menu-${taskId}`).boundingBox();
+      const metadataBox = await page.getByTestId(`kanban-card-metadata-${taskId}`).boundingBox();
+      const footerBox = await page.getByTestId(`kanban-card-footer-${taskId}`).boundingBox();
       const cardBox = await card.boundingBox();
 
       expect(checkboxTargetBox).not.toBeNull();
       expect(titleBox).not.toBeNull();
       expect(menuBox).not.toBeNull();
+      expect(metadataBox).not.toBeNull();
+      expect(footerBox).not.toBeNull();
       expect(cardBox).not.toBeNull();
 
-      if (checkboxTargetBox !== null && titleBox !== null && menuBox !== null && cardBox !== null) {
+      if (
+        checkboxTargetBox !== null &&
+        titleBox !== null &&
+        menuBox !== null &&
+        metadataBox !== null &&
+        footerBox !== null &&
+        cardBox !== null
+      ) {
         expect(menuBox.x + menuBox.width).toBeGreaterThanOrEqual(cardBox.x + cardBox.width - 13);
-        expect(checkboxTargetBox.y).toBeGreaterThanOrEqual(menuBox.y + menuBox.height - 1);
+        // Metadata и target — общий ряд, прижатый к правому нижнему краю.
+        expect(footerBox.height).toBe(40);
         expect(
-          Math.abs(checkboxTargetBox.x + checkboxTargetBox.width - (menuBox.x + menuBox.width)),
+          Math.abs(
+            metadataBox.y +
+              metadataBox.height / 2 -
+              (checkboxTargetBox.y + checkboxTargetBox.height / 2),
+          ),
         ).toBeLessThanOrEqual(1);
+        expect(metadataBox.x + metadataBox.width).toBeLessThanOrEqual(checkboxTargetBox.x + 1);
+        expect(checkboxTargetBox.x + checkboxTargetBox.width).toBeGreaterThanOrEqual(
+          cardBox.x + cardBox.width - 13,
+        );
+        expect(
+          footerBox.y + footerBox.height - (checkboxTargetBox.y + checkboxTargetBox.height),
+        ).toBeLessThanOrEqual(1);
+        expect(checkboxTargetBox.y).toBeGreaterThanOrEqual(titleBox.y + titleBox.height - 1);
         expect(titleBox.y).toBeCloseTo(menuBox.y, 0);
 
         const lines = await textLineRects(page.getByTestId(`kanban-open-${taskId}`));
@@ -6314,9 +6813,7 @@ test.describe("канбан в production shell", () => {
         if (firstLine !== undefined) {
           expect(firstLine.right).toBeLessThanOrEqual(menuBox.x + 1);
 
-          const belowControls = lines.filter(
-            (line) => line.y >= checkboxTargetBox.y + checkboxTargetBox.height - 1,
-          );
+          const belowControls = lines.filter((line) => line.y >= menuBox.y + menuBox.height - 1);
 
           expect(belowControls.length).toBeGreaterThan(0);
 
@@ -6374,7 +6871,7 @@ test.describe("канбан в production shell", () => {
       const menuItems = menu.getByRole("menuitem");
       const buttonCount = await menuItems.count();
 
-      expect(buttonCount).toBeGreaterThanOrEqual(6);
+      expect(buttonCount).toBe(3);
 
       for (let index = 0; index < buttonCount; index += 1) {
         const box = await menuItems.nth(index).boundingBox();
@@ -6382,6 +6879,8 @@ test.describe("канбан в production shell", () => {
         expect(box).not.toBeNull();
         expect(box?.height ?? 0).toBeGreaterThanOrEqual(40);
       }
+
+      await expectNoHorizontalOverflow(page);
     });
 
     test("открывает карточку полноэкранным модалом с focus trap и переживает breakpoint", async ({

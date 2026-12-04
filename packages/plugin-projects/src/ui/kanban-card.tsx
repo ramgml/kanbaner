@@ -4,19 +4,16 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import {
-  ArrowDown,
   ArrowDownToLine,
-  ArrowUp,
   ArrowUpToLine,
   CalendarDays,
   Flag,
   ListTree,
   MoreHorizontal,
-  MoveRight,
   Trash2,
 } from "lucide-react";
 
-import type { Task, TaskColumn, TaskPriority } from "@kanbaner/plugin-tasks/contract";
+import type { Task, TaskPriority } from "@kanbaner/plugin-tasks/contract";
 import { taskPriorityLabel, useCardDisplay } from "@kanbaner/task-ui";
 
 import { CardDescriptionTooltip } from "./card-description-tooltip.tsx";
@@ -117,9 +114,6 @@ export interface KanbanCardProps {
   readonly task: Task;
   readonly index: number;
   readonly columnSize: number;
-  /** Фактические колонки проекта; текущая исключается из меню. */
-  readonly columns: readonly TaskColumn[];
-  readonly currentColumnId: string;
   /** `null` — счётчик неизвестен из-за ошибки запроса, а не реальный ноль. */
   readonly subtaskCount: number | null;
   readonly selected: boolean;
@@ -132,7 +126,6 @@ export interface KanbanCardProps {
   readonly bulkDisabled?: boolean;
   readonly onBulkToggle?: (task: Task, selected: boolean) => void;
   readonly onOpen: (task: Task) => void;
-  readonly onMoveTo: (task: Task, columnId: string) => void;
   readonly onReorder: (task: Task, kind: KanbanReorderKind) => void;
   /** Открывает подтверждение удаления; команду выполняет kanban-view. */
   readonly onDelete: (task: Task) => void;
@@ -151,21 +144,19 @@ export interface KanbanCardProps {
 /**
  * Компактная карточка доски.
  *
- * Заголовок — главный элемент. Теги ограничены двумя видимыми + `+N`, срок
- * получает семантический тон (просрочено/сегодня/завтра/дата) и текстовое
- * описание, а pending/conflict занимают строку только пока актуальны.
- * В заголовке карточки справа сверху находится меню, непосредственно под ним —
- * чекбокс массового выбора. Заголовок идёт inline-потоком и обтекает эту
- * правую колонку, занимая всю ширину ниже неё. Перетаскивание доступно за
- * любую неинтерактивную область карточки и за заголовок; меню «Переместить
- * в…» и кнопки порядка остаются альтернативой для клавиатуры и мобильного.
+ * Заголовок — главный элемент. Теги ограничены двумя видимыми + `+N`, а
+ * приоритет, срок и число подзадач показываются только иконками с полным
+ * текстом в `title`/`aria-label`. Меню действий находится справа сверху, а
+ * metadata и галочка массового выбора делят один нижний ряд: иконки слева,
+ * галочка справа. Поэтому карточка не получает вторую служебную строку, а
+ * заголовок и metadata не перекрываются. Перетаскивание доступно за любую
+ * неинтерактивную область карточки и за заголовок; перенос между колонками
+ * выполняется через модалку задачи.
  */
 export function KanbanCard({
   task,
   index,
   columnSize,
-  columns,
-  currentColumnId,
   subtaskCount,
   selected,
   pending,
@@ -175,7 +166,6 @@ export function KanbanCard({
   bulkDisabled = false,
   onBulkToggle,
   onOpen,
-  onMoveTo,
   onReorder,
   onDelete,
   onDragStart,
@@ -185,7 +175,7 @@ export function KanbanCard({
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPosition, setMenuPosition] = useState<MenuPosition | null>(null);
   const [descriptionTooltipOpen, setDescriptionTooltipOpen] = useState(false);
-  const cardDisplay = useCardDisplay();
+  const cardDisplay = useCardDisplay(task.projectId);
   const cardRef = useRef<HTMLElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -197,9 +187,12 @@ export function KanbanCard({
   const priorityAccent = PRIORITY_ACCENTS[task.priority];
   const due = describeDue(task.dueAt);
   const dueStyle = DUE_STYLES[due.tone];
+  const hasDue = cardDisplay.due && task.dueAt !== null && task.dueAt.trim().length > 0;
+  const hasMetadata = cardDisplay.priority || hasDue || cardDisplay.subtasks;
   const visibleTags = task.tags.slice(0, 2);
   const extraTags = task.tags.length - visibleTags.length;
-  const moveTargets = columns.filter((column) => column.id !== currentColumnId);
+  const subtaskLabel =
+    subtaskCount === null ? "Подзадачи: неизвестно" : `Подзадачи: ${String(subtaskCount)}`;
 
   const hideDescriptionTooltip = useCallback((): void => {
     if (descriptionTooltipTimerRef.current !== null) {
@@ -568,60 +561,11 @@ export function KanbanCard({
           visibility: menuPosition === null ? "hidden" : "visible",
         }}
       >
-        {moveTargets.map((column) => (
-          <button
-            key={column.id}
-            type="button"
-            role="menuitem"
-            tabIndex={-1}
-            data-testid={`kanban-move-${task.id}-${column.id}`}
-            disabled={pending}
-            onClick={() => {
-              closeMenu(true);
-              onMoveTo(task, column.id);
-            }}
-            className="inline-flex min-h-10 items-center gap-1.5 rounded px-2 text-left text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring xl:min-h-7"
-            style={actionButtonStyle}
-          >
-            <MoveRight aria-hidden="true" className="size-3.5 shrink-0" />
-            Переместить в {column.title}
-          </button>
-        ))}
-
         <button
           type="button"
           role="menuitem"
           tabIndex={-1}
-          disabled={pending || index === 0}
-          onClick={() => {
-            closeMenu(true);
-            onReorder(task, "up");
-          }}
-          className="inline-flex min-h-10 items-center gap-1.5 rounded px-2 text-left text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring xl:min-h-7"
-          style={actionButtonStyle}
-        >
-          <ArrowUp aria-hidden="true" className="size-3.5 shrink-0" />
-          Выше
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          tabIndex={-1}
-          disabled={pending || index >= columnSize - 1}
-          onClick={() => {
-            closeMenu(true);
-            onReorder(task, "down");
-          }}
-          className="inline-flex min-h-10 items-center gap-1.5 rounded px-2 text-left text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring xl:min-h-7"
-          style={actionButtonStyle}
-        >
-          <ArrowDown aria-hidden="true" className="size-3.5 shrink-0" />
-          Ниже
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          tabIndex={-1}
+          data-testid={`kanban-reorder-start-${task.id}`}
           disabled={pending || index === 0}
           onClick={() => {
             closeMenu(true);
@@ -636,6 +580,7 @@ export function KanbanCard({
           type="button"
           role="menuitem"
           tabIndex={-1}
+          data-testid={`kanban-reorder-end-${task.id}`}
           disabled={pending || index >= columnSize - 1}
           onClick={() => {
             closeMenu(true);
@@ -700,7 +645,9 @@ export function KanbanCard({
       }}
       className="flex flex-col gap-1.5 rounded-lg border bg-card p-2.5 text-card-foreground transition-shadow"
       style={{
-        borderColor: selected ? "var(--ring)" : "var(--border)",
+        borderTopColor: selected ? "var(--ring)" : "var(--border)",
+        borderRightColor: selected ? "var(--ring)" : "var(--border)",
+        borderBottomColor: selected ? "var(--ring)" : "var(--border)",
         borderLeftColor: priorityAccent.stripeColor,
         borderLeftWidth: "3px",
         opacity: dragging || pending ? 0.62 : 1,
@@ -744,28 +691,6 @@ export function KanbanCard({
           >
             <MoreHorizontal aria-hidden="true" className="size-4" />
           </button>
-
-          <label
-            data-testid={`kanban-bulk-check-target-${task.id}`}
-            className="flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-accent"
-            title="Выбрать задачу"
-          >
-            <input
-              type="checkbox"
-              data-testid={`kanban-bulk-check-${task.id}`}
-              aria-label={`Выбрать задачу ${task.title}`}
-              checked={bulkSelected}
-              disabled={bulkDisabled}
-              onChange={(event) => {
-                onBulkToggle?.(task, event.target.checked);
-              }}
-              onClick={(event) => {
-                // Клик по выбору не открывает карточку и не начинает drag.
-                event.stopPropagation();
-              }}
-              className="size-5 cursor-pointer accent-[var(--primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed"
-            />
-          </label>
         </div>
 
         <span
@@ -830,47 +755,6 @@ export function KanbanCard({
         </ul>
       )}
 
-      {cardDisplay.priority || cardDisplay.due || cardDisplay.subtasks ? (
-        <div
-          data-testid={`kanban-card-metadata-${task.id}`}
-          className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
-        >
-          {cardDisplay.priority ? (
-            <span
-              data-testid={`kanban-priority-${task.id}`}
-              data-priority={task.priority}
-              className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 font-semibold ${priorityAccent.badgeClassName}`}
-            >
-              <Flag aria-hidden="true" className={`size-3 ${priorityAccent.iconClassName}`} />
-              {taskPriorityLabel(task.priority)}
-            </span>
-          ) : null}
-
-          {cardDisplay.due ? (
-            <span
-              data-testid={`kanban-due-${task.id}`}
-              aria-label={due.ariaLabel}
-              title={due.title}
-              className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-medium"
-              style={{ background: dueStyle.background, color: dueStyle.color }}
-            >
-              <CalendarDays aria-hidden="true" className="size-3" />
-              {due.label}
-            </span>
-          ) : null}
-
-          {cardDisplay.subtasks ? (
-            <span
-              data-testid={`kanban-subtasks-${task.id}`}
-              className="inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              <ListTree aria-hidden="true" className="size-3" />
-              Подзадачи: {subtaskCount ?? "—"}
-            </span>
-          ) : null}
-        </div>
-      ) : null}
-
       {pending || conflict ? (
         <div className="flex flex-wrap items-center gap-1">
           {pending ? (
@@ -891,6 +775,82 @@ export function KanbanCard({
             >
               Конфликт версий
             </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {hasMetadata || cardDisplay.showCheckbox ? (
+        <div
+          data-testid={`kanban-card-footer-${task.id}`}
+          className="mt-auto flex items-center gap-1.5"
+        >
+          {hasMetadata ? (
+            <div
+              data-testid={`kanban-card-metadata-${task.id}`}
+              className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-muted-foreground"
+            >
+              {cardDisplay.priority ? (
+                <span
+                  data-testid={`kanban-priority-${task.id}`}
+                  data-priority={task.priority}
+                  role="img"
+                  aria-label={`Приоритет: ${taskPriorityLabel(task.priority)}`}
+                  title={`Приоритет: ${taskPriorityLabel(task.priority)}`}
+                  className={`inline-flex size-6 items-center justify-center rounded-full ${priorityAccent.badgeClassName}`}
+                >
+                  <Flag aria-hidden="true" className={`size-3.5 ${priorityAccent.iconClassName}`} />
+                </span>
+              ) : null}
+
+              {hasDue ? (
+                <span
+                  data-testid={`kanban-due-${task.id}`}
+                  role="img"
+                  aria-label={due.ariaLabel}
+                  title={due.title}
+                  className="inline-flex size-6 items-center justify-center rounded"
+                  style={{ background: dueStyle.background, color: dueStyle.color }}
+                >
+                  <CalendarDays aria-hidden="true" className="size-3.5" />
+                </span>
+              ) : null}
+
+              {cardDisplay.subtasks ? (
+                <span
+                  data-testid={`kanban-subtasks-${task.id}`}
+                  role="img"
+                  aria-label={subtaskLabel}
+                  title={subtaskLabel}
+                  className="inline-flex size-6 items-center justify-center rounded"
+                >
+                  <ListTree aria-hidden="true" className="size-3.5" />
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {cardDisplay.showCheckbox ? (
+            <label
+              data-testid={`kanban-bulk-check-target-${task.id}`}
+              className="ml-auto flex size-10 shrink-0 cursor-pointer items-center justify-center rounded-md hover:bg-accent"
+              title="Выбрать задачу"
+            >
+              <input
+                type="checkbox"
+                data-testid={`kanban-bulk-check-${task.id}`}
+                aria-label={`Выбрать задачу ${task.title}`}
+                checked={bulkSelected}
+                disabled={bulkDisabled}
+                onChange={(event) => {
+                  onBulkToggle?.(task, event.target.checked);
+                }}
+                onClick={(event) => {
+                  // Клик по выбору не открывает карточку и не начинает drag.
+                  event.stopPropagation();
+                }}
+                className="size-5 cursor-pointer accent-[var(--primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed"
+              />
+            </label>
           ) : null}
         </div>
       ) : null}

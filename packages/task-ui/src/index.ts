@@ -71,6 +71,7 @@ export {
   CARD_DISPLAY_DEFAULT,
   CARD_DISPLAY_EVENT,
   CARD_DISPLAY_STORAGE_KEY,
+  cardDisplayStorageKey,
   getCardDisplaySnapshot,
   getServerCardDisplaySnapshot,
   normalizeCardDisplay,

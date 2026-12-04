@@ -53,6 +53,31 @@ export type QuickDraftField = "column" | "due" | "tags";
 /** Поле карточки с inline-редактором. */
 export type InlineField = "title" | "description";
 
+/**
+ * Цель внутри select приоритета.
+ *
+ * Нативный список раскрывается в рамках одного mouse-жеста. Если начать
+ * autosave на pointerdown, `busy` отключит select до выбора и браузер
+ * закроет список. Такой жест обрабатывается отдельно: черновик и приоритет
+ * сохраняются одной partial-командой на `change`.
+ */
+function isPrioritySelectTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element && target.closest('[data-testid="kanban-modal-priority"]') !== null
+  );
+}
+
+/**
+ * Контрол перехода к другой карточке внутри модала (родитель/подзадача).
+ *
+ * Если фокус уходит на него, отложенный autosave не запускается здесь:
+ * `busy` отключил бы кнопку до клика. Переход сам сохраняет черновик перед
+ * сменой задачи.
+ */
+function isInlineNavigationTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && target.closest("[data-kanban-inline-navigation]") !== null;
+}
+
 /** Markdown-ссылки и контролы внутри display не должны запускать inline-редактор. */
 function isInteractiveInlineTarget(target: EventTarget, currentTarget: HTMLElement): boolean {
   if (!(target instanceof Element)) {
@@ -80,6 +105,12 @@ export interface InlineEditSession {
   readonly initial: string;
   readonly draft: string;
   readonly expectedVersion: number;
+  /**
+   * Выбранный в select приоритет, который ещё не сохранён вместе с черновиком.
+   * Хранится отдельно от задачи, чтобы выбор не пропадал при пустом заголовке,
+   * ошибке сервера или конфликте версий.
+   */
+  readonly priorityDraft: TaskPriority | null;
 }
 
 export interface TaskModalProps {
@@ -271,6 +302,11 @@ export function TaskModal({
   const previousTaskIdRef = useRef(task.id);
   const inlineField = inlineSession?.field ?? null;
   const inlineTaskId = inlineSession?.taskId ?? null;
+  /** Фокус ушёл в priority select: autosave отложен до ухода с контрола. */
+  const deferredPrioritySaveRef = useRef(false);
+  /** Для текущего фокуса priority уже отправлена combined/priority-команда. */
+  const priorityChangeDispatchedRef = useRef(false);
+  const priorityValue = inlineSession?.priorityDraft ?? task.priority;
 
   useEffect(() => {
     cancelInlineRef.current = onCancelInline;
@@ -279,6 +315,13 @@ export function TaskModal({
   useEffect(() => {
     saveInlineRef.current = onSaveInline;
   }, [onSaveInline]);
+
+  // Каждая новая inline-сессия и смена карточки начинают новый эпизод
+  // взаимодействия с select приоритета.
+  useEffect(() => {
+    deferredPrioritySaveRef.current = false;
+    priorityChangeDispatchedRef.current = false;
+  }, [inlineField, inlineTaskId]);
 
   // Оба редактора показывают весь текст без внутренней прокрутки. Заголовок
   // переносится только визуально, а Markdown описания сохраняет свои строки.
@@ -393,6 +436,19 @@ export function TaskModal({
       // поэтому autosave начинается уже на pointerdown. Фокус возвращаем на
       // фактический контрол пользователя, а не на display редактора.
       if (event.target instanceof Node && editor.contains(event.target)) {
+        return;
+      }
+
+      // Нативный select приоритета должен получить весь жест до выбора:
+      // autosave на pointerdown ставит busy и отключает контрол. Сохраняет
+      // его `onPriority` вместе с черновиком одной командой.
+      if (isPrioritySelectTarget(event.target)) {
+        return;
+      }
+
+      // Переход к родителю/подзадаче сам сохраняет черновик до смены задачи.
+      // Autosave на pointerdown отключил бы кнопку до клика.
+      if (isInlineNavigationTarget(event.target)) {
         return;
       }
 
@@ -729,6 +785,49 @@ export function TaskModal({
       return;
     }
 
+    // Фокус ушёл на select приоритета: autosave отложен до выбора, чтобы
+    // busy не отключил контрол посреди native-жеста.
+    if (isPrioritySelectTarget(nextTarget)) {
+      deferredPrioritySaveRef.current = true;
+      return;
+    }
+
+    // Переход к родителю/подзадаче сохранит черновик сам перед сменой задачи.
+    // Ранний autosave отключил бы кнопку до клика.
+    if (isInlineNavigationTarget(nextTarget)) {
+      return;
+    }
+
+    restoreDisplayOnInlineEndRef.current = false;
+    outsideFocusTargetRef.current = nextTarget instanceof HTMLElement ? nextTarget : null;
+    onSaveInline();
+  };
+
+  /**
+   * Уход с select приоритета без combined-команды.
+   *
+   * Native-список можно закрыть Escape или выбрать текущее значение — тогда
+   * `change` не приходит. Отложенный autosave обязан выполниться ровно один
+   * раз. Если `change` уже отправил combined-команду, повтор не нужен.
+   * Переход к другой карточке сохраняет черновик сам.
+   */
+  const onPriorityBlur = (event: ReactFocusEvent<HTMLSelectElement>): void => {
+    const deferred = deferredPrioritySaveRef.current;
+    const dispatched = priorityChangeDispatchedRef.current;
+
+    deferredPrioritySaveRef.current = false;
+    priorityChangeDispatchedRef.current = false;
+
+    if (!deferred || dispatched) {
+      return;
+    }
+
+    const nextTarget = event.relatedTarget;
+
+    if (isInlineNavigationTarget(nextTarget)) {
+      return;
+    }
+
     restoreDisplayOnInlineEndRef.current = false;
     outsideFocusTargetRef.current = nextTarget instanceof HTMLElement ? nextTarget : null;
     onSaveInline();
@@ -822,6 +921,7 @@ export function TaskModal({
             <button
               type="button"
               data-testid="kanban-modal-parent"
+              data-kanban-inline-navigation="true"
               disabled={busy}
               onClick={() => {
                 onOpenTask(parentTask.id);
@@ -1159,6 +1259,7 @@ export function TaskModal({
                       <button
                         type="button"
                         data-testid={`kanban-subtask-${subtask.id}`}
+                        data-kanban-inline-navigation="true"
                         disabled={busy}
                         onClick={() => {
                           onOpenTask(subtask.id);
@@ -1240,11 +1341,14 @@ export function TaskModal({
                 </span>
                 <select
                   data-testid="kanban-modal-priority"
-                  value={task.priority}
+                  value={priorityValue}
                   disabled={busy}
                   onChange={(event) => {
+                    priorityChangeDispatchedRef.current = true;
+                    deferredPrioritySaveRef.current = false;
                     onPriority(event.target.value as TaskPriority);
                   }}
+                  onBlur={onPriorityBlur}
                   className={inputClass}
                 >
                   {taskPriorities().map((priority) => (
