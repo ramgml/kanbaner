@@ -1,6 +1,6 @@
 {
   "name": "@kanbaner/plugin-sdk",
-  "version": "0.4.0-dev.0",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Публичный SDK плагинов Kanbaner. Каркас без доменной логики.",
