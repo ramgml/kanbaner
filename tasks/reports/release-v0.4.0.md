@@ -1,6 +1,6 @@
 # Release v0.4.0
 
-Статус: **готов к публикации**. Дата: 2026-12-04. Release-ветка: `release/0.4.0`.
+Статус: **опубликован**. Дата: 2026-12-04. Release-ветка: `release/0.4.0`.
 Version commit: `56802402d9616860ba41bc3ea604bf935a1ee615`
 (`chore: release v0.4.0`).
 
@@ -113,9 +113,42 @@ Chromium. Waiver для `0.3.0` на этот релиз не распростр
 
 ## Публикация
 
-Заполняется после проверок: merge в `main`, annotated tag, обратный merge в
-`dev`, следующая development-версия, GitHub Release, archive/checksum assets и
-production smoke.
+- Финальный release HEAD: `0e716db922246781e58503c1cc9e34ea0f5d8961`.
+- Merge в `main`: **`0f28077a04c85a07328e554404248abc62927fee`**; tree совпадает
+  с release HEAD (tree `10f5507f…`), независимый `pnpm check` на `main`:
+  **164 files / 2356 tests**, чистая установка, lockfile неизменен.
+- Annotated tag: **`v0.4.0`**, tag object
+  `5d49ac43f155a2fca93dc754725bfe7822e8dd98`, dereferenced commit `0f28077`.
+  `origin/main` и tag опубликованы без force-push; удалённый tag deref совпадает.
+- Обратный merge в `dev`: **`948119a8a795bbf0d24fd5caa6122450b0a3c179`**.
+  Clean dev check: **164 files / 2356 tests**, imports/composition/SQLite зелёные.
+- Следующая development-версия `0.5.0-dev.0`: version commit `11464176`
+  (включая `requires.kanbaner.tasks: ^0.5.0-dev.0` из замечания review), merge
+  **`6c218f3e5d4c1c53bcee70674dd0ae710ebeadbf`**; merge queue повторно выполнила
+  полный `pnpm check` на ветке и `dev`.
+- Release-ветка `release/0.4.0` и временные worktree удалены после интеграции.
+- GitHub Release: https://github.com/ramgml/kanbaner/releases/tag/v0.4.0 —
+  stable (`isDraft=false`, `isPrerelease=false`), опубликован 2026-12-04.
+- Assets: `kanbaner-0.4.0.tar.gz` (**1858845 bytes**) и
+  `kanbaner-0.4.0.tar.gz.sha256`. Архив создан от annotated tag; все 895 файлов
+  побайтово совпадают с git-блобами тега, установка, native SQLite/FTS5 и
+  production build из распаковки зелёные.
+- SHA-256:
+  **`6a63e34ac089185f73063c2d1bc760ea99a772bbb668d9079dcac940ecf7f93a`**.
+  Оба assets скачаны после публикации; checksum и byte-for-byte сравнение
+  совпали с проверенным архивом.
+- Production переключён на tagged worktree `.worktrees/main-release-v0.4.0`
+  (`0f28077`). Перед переключением создан online backup
+  `/home/aero/.local/share/kanbaner/backups/production-pre-v0.4.0-0f28077-1796384765.sqlite`:
+  **1916928 bytes / 468 pages**, `integrity: ok`; независимый readonly
+  `integrity_check` успешен. Прежний `v0.3.0` и backup-сервер остановлены
+  graceful (`shutdown complete`).
+- Production Chromium smoke: health/plugins/kanban/favicon — 200; tasks,
+  projects, notes, search и opencode имеют версию `0.4.0`, fixture — `1.0.0`.
+  Чекбокс карточки: target **24×24**, input **16×16**, footer **24 px**;
+  заголовок 80 px и меню 40×40 сохраняют hit targets. Priority select остаётся
+  сфокусирован после mouse-up; существующие title и priority не изменились,
+  page errors нет. Runtime worktree сохранён.
 
 ## Известные ограничения
 
