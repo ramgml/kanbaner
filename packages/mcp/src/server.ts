@@ -21,7 +21,7 @@ import { isPlainObject } from "./json.ts";
 import { buildToolCatalog, supportsStructuredOutput, type UniversalTool } from "./tools.ts";
 
 export const SERVER_NAME = "kanbaner-universal";
-export const SERVER_VERSION = "0.3.0";
+export const SERVER_VERSION = "0.4.0-dev.0";
 
 type SchemaParameter = Parameters<typeof createSchemaValidator>[0];
 
