@@ -1,6 +1,6 @@
 # Release v0.3.0
 
-Статус: **подготовка**. Дата: 2026-12-03. Release-ветка: `release/0.3.0`.
+Статус: **подготовка**. Дата: 2026-12-04. Release-ветка: `release/0.3.0`.
 Version commit: `abebed35c33779e9836b0c5022497c60570354b8`
 (`chore: release v0.3.0`).
 
@@ -48,7 +48,7 @@ Chromium.
 
 ## Changelog и миграции
 
-- Добавлена секция `[0.3.0] - 2026-12-03`; ссылки `[Unreleased]`, `[0.3.0]`
+- Добавлена секция `[0.3.0] - 2026-12-04`; ссылки `[Unreleased]`, `[0.3.0]`
   обновлены.
 - Схема SQLite и миграции не менялись относительно `0.2.0`; новых миграций нет.
 - Обновление: online backup через Storage Provider, остановка приложения,
@@ -64,16 +64,21 @@ Chromium.
 - [x] Version worker: frozen lockfile install со strict peer dependencies и
       полный `pnpm check` зелёные; 22 версионных файла, lockfile не изменился.
       Deprecated-зависимостей и unmet peer dependencies не обнаружено.
-- [ ] Независимый контроль release HEAD: frozen install, полный `pnpm check`,
+- [x] Независимый контроль `9a38133`: frozen install, полный `pnpm check`,
       imports, composition, native SQLite и полный production Playwright.
+      Результат: **164 test files / 2356 tests**, **197/197 E2E**, build ok.
+      Последующие изменения ограничены release-документацией.
 - [ ] Миграции на чистой базе, повторный запуск и native SQLite/FTS5 smoke.
 - [ ] Обновление копии данных с предыдущего тега `v0.2.0` и проверка
       пользовательских ресурсов/search.
 - [ ] Online `.backup()` активного provider и offline restore в новый каталог.
 - [ ] Установка и production build из архива исходников release HEAD.
-- [ ] Проверка отсутствия секретов в дереве и истории; dedicated scanner,
-      если недоступен, будет явно указан как ограничение.
-- [ ] Независимое release review.
+- [x] Проверка отсутствия секретов в дереве и истории: high-confidence token и
+      private-key markers не найдены; tracked SQLite/WAL/SHM/data/backups нет.
+      Единственный env-подобный путь — `.env.example`. Dedicated `gitleaks`
+      недоступен; это ограничение проверки.
+- [ ] Независимое release review. Первое ревью нашло medium в таблице следующей
+      development-версии; исправлено на `0.4.0-dev.0`, нужно повторное approve.
 
 ## Публикация
 
